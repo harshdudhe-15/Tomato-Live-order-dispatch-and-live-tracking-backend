@@ -10,6 +10,7 @@ from redis.asyncio import Redis
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from app.core.errors import (
     AuthorizationError,
@@ -228,13 +229,10 @@ def verify_order_read_access(order: Order, role: str, actor_id: uuid.UUID) -> No
 
 
 async def get_order_with_items(session: AsyncSession, order_id: uuid.UUID) -> Order:
-    order = (await session.execute(select(Order).where(Order.id == order_id))).scalar_one_or_none()
+    stmt = select(Order).options(selectinload(Order.items)).where(Order.id == order_id)
+    order = (await session.execute(stmt)).scalar_one_or_none()
     if order is None:
         raise NotFoundError("Order not found.", code="ORDER_NOT_FOUND")
-    items = list(
-        (await session.execute(select(OrderItem).where(OrderItem.order_id == order.id))).scalars().all()
-    )
-    order.items = items
     return order
 
 

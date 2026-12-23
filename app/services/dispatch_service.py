@@ -238,11 +238,12 @@ async def _try_create_offer_for_rider(
         ).scalar_one_or_none()
         if existing_pending is not None:
             if existing_pending.expires_at > now_db:
+                existing_offer_id = str(existing_pending.id)
                 await session.rollback()
                 return {
                     "dispatched": False,
                     "status": "already_has_pending_offer",
-                    "offer_id": str(existing_pending.id),
+                    "offer_id": existing_offer_id,
                 }
             # Stale pending offer past expires_at: expire inline inside this transaction.
             stale_rider = (

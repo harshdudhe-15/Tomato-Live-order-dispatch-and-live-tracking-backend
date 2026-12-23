@@ -156,12 +156,15 @@ async def process_payment_webhook(
                 "Webhook event ID was already processed with a different payload.",
                 code="WEBHOOK_PAYLOAD_CONFLICT",
             ) from exc
+        order_peek = (
+            await session.execute(select(Order).where(Order.id == order_id))
+        ).scalar_one_or_none()
         return {
             "status": "ok",
             "event_id": event_id,
             "duplicate": True,
             "order_id": str(order_id),
-            "payment_status": order.payment_status,
+            "payment_status": order_peek.payment_status if order_peek else None,
             "message": "Duplicate webhook event acknowledged without reprocessing.",
         }
 
