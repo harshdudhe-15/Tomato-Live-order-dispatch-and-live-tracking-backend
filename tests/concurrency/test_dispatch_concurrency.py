@@ -9,7 +9,7 @@ import pytest
 from httpx import AsyncClient
 from redis.asyncio import Redis
 from sqlalchemy import func, select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.models import (
     Assignment,
@@ -101,7 +101,7 @@ async def test_twenty_concurrent_identical_order_requests(client: AsyncClient):
 
 @pytest.mark.asyncio
 async def test_concurrent_dispatch_and_parallel_acceptance(
-    client: AsyncClient, db_session: AsyncSession, clean_redis: Redis, webhook_secret: str
+    client: AsyncClient, pg_engine, db_session: AsyncSession, clean_redis: Redis, webhook_secret: str
 ):
     actors, oid_str = await _seed_and_make_ready(client, webhook_secret, riders=3, capacity=1)
     oid = uuid.UUID(oid_str)
@@ -122,9 +122,15 @@ async def test_concurrent_dispatch_and_parallel_acceptance(
         await db_session.execute(select(func.count(RiderOffer.id)).where(RiderOffer.order_id == oid))
     ).scalar_one() == 0
 
-    # Run 5 concurrent dispatch workers for the same order -> strictly 1 pending offer
+    # Run 5 concurrent dispatch workers, each with its own DB session -> strictly 1 pending offer
+    factory = async_sessionmaker(pg_engine, class_=AsyncSession, expire_on_commit=False, autoflush=False)
+
+    async def _worker_dispatch() -> dict:
+        async with factory() as worker_session:
+            return await dispatch_order(worker_session, clean_redis, oid)
+
     results = await asyncio.gather(
-        *[dispatch_order(db_session, clean_redis, oid) for _ in range(5)],
+        *[_worker_dispatch() for _ in range(5)],
         return_exceptions=True,
     )
     created = [r for r in results if isinstance(r, dict) and r.get("dispatched") is True]
