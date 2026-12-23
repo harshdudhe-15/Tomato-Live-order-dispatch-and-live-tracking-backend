@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import time
 import uuid
+from collections.abc import Awaitable
+from typing import Any, cast
 
 from redis.asyncio import Redis
 
@@ -63,14 +65,17 @@ async def check_rate_limit(
     member = f"{now_ms}:{uuid.uuid4().hex[:12]}"
 
     try:
-        result = await redis.eval(
-            SLIDING_WINDOW_LUA,
-            1,
-            key,
-            now_ms,
-            window_ms,
-            limit,
-            member,
+        result = await cast(
+            Awaitable[Any],
+            redis.eval(
+                SLIDING_WINDOW_LUA,
+                1,
+                key,
+                str(now_ms),
+                str(window_ms),
+                str(limit),
+                member,
+            ),
         )
         allowed, remaining, retry_after = int(result[0]), int(result[1]), int(result[2])
     except Exception as exc:

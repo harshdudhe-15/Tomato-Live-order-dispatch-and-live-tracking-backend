@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import json
 import uuid
+from collections.abc import Awaitable
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, cast
 
 from redis.asyncio import Redis
 from sqlalchemy import select
@@ -53,7 +54,7 @@ def tracking_phase_for_order(order_status: str, rider_id: uuid.UUID | str | None
 async def set_rider_active_order(redis: Redis, rider_id: uuid.UUID | str, order_id: uuid.UUID | str) -> None:
     try:
         key = rider_active_orders_key(rider_id)
-        await redis.sadd(key, str(order_id))
+        await cast(Awaitable[int], redis.sadd(key, str(order_id)))
         await redis.expire(key, 86400)
     except Exception as exc:
         logger.warning("Failed to add active order to rider map", extra={"error": str(exc)})
@@ -61,7 +62,7 @@ async def set_rider_active_order(redis: Redis, rider_id: uuid.UUID | str, order_
 
 async def remove_rider_active_order(redis: Redis, rider_id: uuid.UUID | str, order_id: uuid.UUID | str) -> None:
     try:
-        await redis.srem(rider_active_orders_key(rider_id), str(order_id))
+        await cast(Awaitable[int], redis.srem(rider_active_orders_key(rider_id), str(order_id)))
     except Exception as exc:
         logger.warning("Failed to remove active order from rider map", extra={"error": str(exc)})
 

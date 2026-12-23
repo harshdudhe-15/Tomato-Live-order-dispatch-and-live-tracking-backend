@@ -3,8 +3,9 @@ from __future__ import annotations
 import math
 import time
 import uuid
+from collections.abc import Awaitable
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, cast
 
 from redis.asyncio import Redis
 from sqlalchemy import select
@@ -154,26 +155,29 @@ async def seed_rider_location(
     rid = str(rider_id)
     now_ts = time.time()
     now_iso = datetime.now(UTC).isoformat()
-    await redis.eval(
-        INGEST_LOCATION_LUA,
-        4,
-        GEO_RIDERS_KEY,
-        f"{RIDER_LOCATION_PREFIX}{rid}",
-        f"{RIDER_PRESENCE_PREFIX}{rid}",
-        RIDERS_LAST_SEEN_KEY,
-        rid,
-        str(lng),
-        str(lat),
-        str(speed),
-        str(heading),
-        str(now_ts),
-        str(now_ts),
-        now_iso,
-        str(settings.rider_offline_seconds),
-        str(settings.eta_speed_smoothing_alpha),
-        str(settings.eta_default_speed_kmh),
-        str(settings.eta_min_speed_kmh),
-        str(settings.eta_max_speed_kmh),
+    await cast(
+        Awaitable[Any],
+        redis.eval(
+            INGEST_LOCATION_LUA,
+            4,
+            GEO_RIDERS_KEY,
+            f"{RIDER_LOCATION_PREFIX}{rid}",
+            f"{RIDER_PRESENCE_PREFIX}{rid}",
+            RIDERS_LAST_SEEN_KEY,
+            rid,
+            str(lng),
+            str(lat),
+            str(speed),
+            str(heading),
+            str(now_ts),
+            str(now_ts),
+            now_iso,
+            str(settings.rider_offline_seconds),
+            str(settings.eta_speed_smoothing_alpha),
+            str(settings.eta_default_speed_kmh),
+            str(settings.eta_min_speed_kmh),
+            str(settings.eta_max_speed_kmh),
+        ),
     )
 
 
@@ -235,26 +239,29 @@ async def ingest_rider_location(
     rid = str(rider_id)
 
     try:
-        res = await redis.eval(
-            INGEST_LOCATION_LUA,
-            4,
-            GEO_RIDERS_KEY,
-            f"{RIDER_LOCATION_PREFIX}{rid}",
-            f"{RIDER_PRESENCE_PREFIX}{rid}",
-            RIDERS_LAST_SEEN_KEY,
-            rid,
-            str(lng),
-            str(lat),
-            str(speed) if speed is not None else "",
-            str(heading) if heading is not None else "",
-            str(client_ts),
-            str(server_ts),
-            server_iso,
-            str(settings.rider_offline_seconds),
-            str(settings.eta_speed_smoothing_alpha),
-            str(settings.eta_default_speed_kmh),
-            str(settings.eta_min_speed_kmh),
-            str(settings.eta_max_speed_kmh),
+        res = await cast(
+            Awaitable[Any],
+            redis.eval(
+                INGEST_LOCATION_LUA,
+                4,
+                GEO_RIDERS_KEY,
+                f"{RIDER_LOCATION_PREFIX}{rid}",
+                f"{RIDER_PRESENCE_PREFIX}{rid}",
+                RIDERS_LAST_SEEN_KEY,
+                rid,
+                str(lng),
+                str(lat),
+                str(speed) if speed is not None else "",
+                str(heading) if heading is not None else "",
+                str(client_ts),
+                str(server_ts),
+                server_iso,
+                str(settings.rider_offline_seconds),
+                str(settings.eta_speed_smoothing_alpha),
+                str(settings.eta_default_speed_kmh),
+                str(settings.eta_min_speed_kmh),
+                str(settings.eta_max_speed_kmh),
+            ),
         )
         updated = int(res[0]) == 1
         smoothed_speed = float(res[1]) if res[1] else smooth_speed(None, speed)
@@ -268,7 +275,7 @@ async def ingest_rider_location(
         # Normal pings do NOT write to PostgreSQL.
         active_order_ids: set[str] = set()
         try:
-            cached = await redis.smembers(rider_active_orders_key(rid))
+            cached = await cast(Awaitable[set[str]], redis.smembers(rider_active_orders_key(rid)))
             active_order_ids = {str(x) for x in cached} if cached else set()
         except Exception:
             active_order_ids = set()
@@ -435,14 +442,17 @@ async def evict_stale_riders(redis: Redis) -> list[str]:
     stale_candidates = await redis.zrangebyscore(RIDERS_LAST_SEEN_KEY, "-inf", cutoff, start=0, num=200)
     evicted: list[str] = []
     for rid in stale_candidates:
-        removed = await redis.eval(
-            EVICT_STALE_RIDER_LUA,
-            3,
-            GEO_RIDERS_KEY,
-            RIDERS_LAST_SEEN_KEY,
-            f"{RIDER_PRESENCE_PREFIX}{rid}",
-            rid,
-            str(cutoff),
+        removed = await cast(
+            Awaitable[Any],
+            redis.eval(
+                EVICT_STALE_RIDER_LUA,
+                3,
+                GEO_RIDERS_KEY,
+                RIDERS_LAST_SEEN_KEY,
+                f"{RIDER_PRESENCE_PREFIX}{rid}",
+                rid,
+                str(cutoff),
+            ),
         )
         if int(removed) == 1:
             evicted.append(str(rid))
