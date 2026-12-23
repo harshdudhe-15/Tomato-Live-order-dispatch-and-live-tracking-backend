@@ -1,3 +1,9 @@
+# Environment & Secrets
+.env
+.env.*
+!.env.example
+!.env.*.example
+
 # Python
 __pycache__/
 *.py[cod]
@@ -7,34 +13,34 @@ __pycache__/
 .venv/
 venv/
 env/
+*.egg-info/
+
+# Node / Frontend
+node_modules/
+dist/
+build/
+
+# Testing & Linters
 .pytest_cache/
+.mypy_cache/
 .ruff_cache/
 .coverage
 htmlcov/
 coverage.xml
-*.egg-info/
-dist/
-build/
 
-# Environment & Secrets
-.env
-.env.local
-.env.*.local
+# Logs, Keys & Local Databases
+*.log
 *.pem
 *.key
+*.sqlite3
+*.db
+dump.rdb
+celerybeat-schedule*
+benchmark_results*.json
+simulator_results*.json
 
 # IDE & OS
 .vscode/
 .idea/
 .DS_Store
 Thumbs.db
-
-# Node / Frontend
-frontend/node_modules/
-frontend/dist/
-
-# Logs & Artifacts
-*.log
-celerybeat-schedule*
-benchmark_results*.json
-simulator_results*.json
