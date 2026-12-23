@@ -1,0 +1,137 @@
+{
+  "info": {
+    "name": "Tomato Live API",
+    "description": "Complete order dispatch, payment webhook, SSE tracking, and grounded AI support lifecycle.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    { "key": "baseUrl", "value": "http://localhost:8000" },
+    { "key": "customerToken", "value": "" },
+    { "key": "restaurantToken", "value": "" },
+    { "key": "riderToken", "value": "" },
+    { "key": "restaurantId", "value": "" },
+    { "key": "riderId", "value": "" },
+    { "key": "orderId", "value": "" },
+    { "key": "offerId", "value": "" }
+  ],
+  "item": [
+    {
+      "name": "1. Create Evaluator Actors",
+      "request": {
+        "method": "POST",
+        "url": "{{baseUrl}}/api/eval/actors",
+        "header": [{ "key": "Content-Type", "value": "application/json" }],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"riders\": 2,\n  \"restaurants\": 1,\n  \"customers\": 1,\n  \"near\": { \"lat\": 19.9975, \"lng\": 73.7898 },\n  \"rider_capacity\": 2\n}"
+        }
+      }
+    },
+    {
+      "name": "2. Create Order (Idempotent)",
+      "request": {
+        "method": "POST",
+        "url": "{{baseUrl}}/api/orders",
+        "header": [
+          { "key": "Authorization", "value": "Bearer {{customerToken}}" },
+          { "key": "Idempotency-Key", "value": "demo-order-001" },
+          { "key": "Content-Type", "value": "application/json" }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"restaurant_id\": \"{{restaurantId}}\",\n  \"items\": [{ \"name\": \"Pizza\", \"quantity\": 2, \"unit_price\": 225 }],\n  \"delivery_location\": { \"lat\": 20.001, \"lng\": 73.792 },\n  \"total\": 450\n}"
+        }
+      }
+    },
+    {
+      "name": "3. Payment Webhook (Signed)",
+      "request": {
+        "method": "POST",
+        "url": "{{baseUrl}}/api/payments/webhook",
+        "header": [
+          { "key": "Content-Type", "value": "application/json" },
+          { "key": "X-Signature", "value": "t=<unix>,v1=<hmac_sha256>" }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"id\": \"evt_demo_001\",\n  \"type\": \"payment.succeeded\",\n  \"data\": { \"order_id\": \"{{orderId}}\", \"amount\": 450 }\n}"
+        }
+      }
+    },
+    {
+      "name": "4. Restaurant Accept Order",
+      "request": {
+        "method": "POST",
+        "url": "{{baseUrl}}/api/orders/{{orderId}}/status",
+        "header": [
+          { "key": "Authorization", "value": "Bearer {{restaurantToken}}" },
+          { "key": "Content-Type", "value": "application/json" }
+        ],
+        "body": { "mode": "raw", "raw": "{ \"status\": \"ACCEPTED\" }" }
+      }
+    },
+    {
+      "name": "5. Restaurant Mark Order READY",
+      "request": {
+        "method": "POST",
+        "url": "{{baseUrl}}/api/orders/{{orderId}}/status",
+        "header": [
+          { "key": "Authorization", "value": "Bearer {{restaurantToken}}" },
+          { "key": "Content-Type", "value": "application/json" }
+        ],
+        "body": { "mode": "raw", "raw": "{ \"status\": \"READY\" }" }
+      }
+    },
+    {
+      "name": "6. Rider Location Ping",
+      "request": {
+        "method": "POST",
+        "url": "{{baseUrl}}/api/riders/{{riderId}}/location",
+        "header": [
+          { "key": "Authorization", "value": "Bearer {{riderToken}}" },
+          { "key": "Content-Type", "value": "application/json" }
+        ],
+        "body": { "mode": "raw", "raw": "{ \"lat\": 19.9975, \"lng\": 73.7898, \"speed\": 25, \"heading\": 90 }" }
+      }
+    },
+    {
+      "name": "7. Rider Poll Offers",
+      "request": {
+        "method": "GET",
+        "url": "{{baseUrl}}/api/riders/{{riderId}}/offers",
+        "header": [{ "key": "Authorization", "value": "Bearer {{riderToken}}" }]
+      }
+    },
+    {
+      "name": "8. Rider Accept Offer",
+      "request": {
+        "method": "POST",
+        "url": "{{baseUrl}}/api/riders/{{riderId}}/offers/{{offerId}}/accept",
+        "header": [{ "key": "Authorization", "value": "Bearer {{riderToken}}" }]
+      }
+    },
+    {
+      "name": "9. SSE Live Tracking",
+      "request": {
+        "method": "GET",
+        "url": "{{baseUrl}}/api/orders/{{orderId}}/track",
+        "header": [{ "key": "Authorization", "value": "Bearer {{customerToken}}" }]
+      }
+    },
+    {
+      "name": "10. Ask AI Support",
+      "request": {
+        "method": "POST",
+        "url": "{{baseUrl}}/api/support/ask",
+        "header": [
+          { "key": "Authorization", "value": "Bearer {{customerToken}}" },
+          { "key": "Content-Type", "value": "application/json" }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{ \"order_id\": \"{{orderId}}\", \"question\": \"Where is my order?\" }"
+        }
+      }
+    }
+  ]
+}
