@@ -151,7 +151,12 @@ async def dispatch_order(
 
     # No candidate available right now: keep READY, record wait reason, advance cycle after cooldown.
     order = (
-        await session.execute(select(Order).where(Order.id == order_id).with_for_update())
+        await session.execute(
+            select(Order)
+            .where(Order.id == order_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
     ).scalar_one_or_none()
     if order is not None and order.status == OrderStatus.READY.value and order.rider_id is None:
         now_db = await _db_now(session)
@@ -204,7 +209,12 @@ async def _try_create_offer_for_rider(
     try:
         # 1. Lock Order first
         order = (
-            await session.execute(select(Order).where(Order.id == order_id).with_for_update())
+            await session.execute(
+                select(Order)
+                .where(Order.id == order_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
         ).scalar_one_or_none()
         if order is None or order.status != OrderStatus.READY.value:
             await session.rollback()
@@ -258,7 +268,12 @@ async def _try_create_offer_for_rider(
 
         # 2. Lock candidate Rider
         rider = (
-            await session.execute(select(Rider).where(Rider.id == rider_id).with_for_update())
+            await session.execute(
+                select(Rider)
+                .where(Rider.id == rider_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
         ).scalar_one_or_none()
         if rider is None or not rider.is_active:
             await session.rollback()
@@ -450,29 +465,41 @@ async def accept_offer(
     Strictly follows global lock order: Order -> Rider -> Offer -> Assignment.
     Acceptance and expiration are mutually exclusive via DB row locks and DB clock.
     """
-    # Resolve offer -> order_id without locking first so we can acquire locks in global order.
+    # Resolve offer -> (rider_id, order_id) as scalar columns so no stale ORM row
+    # enters the identity map before we acquire row locks in global order.
     offer_peek = (
-        await session.execute(select(RiderOffer).where(RiderOffer.id == offer_id))
-    ).scalar_one_or_none()
+        await session.execute(
+            select(RiderOffer.rider_id, RiderOffer.order_id).where(RiderOffer.id == offer_id)
+        )
+    ).one_or_none()
     if offer_peek is None:
         raise NotFoundError("Offer not found.", code="OFFER_NOT_FOUND")
-    if offer_peek.rider_id != rider_id:
+    peek_rider_id, order_id = offer_peek
+    if peek_rider_id != rider_id:
         raise AuthorizationError("This offer is not addressed to you.", code="OFFER_FORBIDDEN")
-
-    order_id = offer_peek.order_id
 
     for attempt in range(MAX_TX_RETRIES):
         try:
-            # 1. Lock Order
+            # 1. Lock Order (populate_existing refreshes any previously cached state)
             order = (
-                await session.execute(select(Order).where(Order.id == order_id).with_for_update())
+                await session.execute(
+                    select(Order)
+                    .where(Order.id == order_id)
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
             ).scalar_one_or_none()
             if order is None:
                 raise NotFoundError("Order not found.", code="ORDER_NOT_FOUND")
 
             # 2. Lock Rider
             rider = (
-                await session.execute(select(Rider).where(Rider.id == rider_id).with_for_update())
+                await session.execute(
+                    select(Rider)
+                    .where(Rider.id == rider_id)
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
             ).scalar_one_or_none()
             if rider is None or not rider.is_active:
                 raise AuthorizationError("Rider is inactive or not found.", code="RIDER_INACTIVE")
@@ -480,7 +507,10 @@ async def accept_offer(
             # 3. Lock Offer
             offer = (
                 await session.execute(
-                    select(RiderOffer).where(RiderOffer.id == offer_id).with_for_update()
+                    select(RiderOffer)
+                    .where(RiderOffer.id == offer_id)
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
                 )
             ).scalar_one_or_none()
             if offer is None:
@@ -685,14 +715,27 @@ async def expire_due_offers(session: AsyncSession, limit: int = 100) -> list[str
         try:
             # Strict global lock order: Order -> Rider -> Offer
             order = (
-                await session.execute(select(Order).where(Order.id == order_id).with_for_update())
+                await session.execute(
+                    select(Order)
+                    .where(Order.id == order_id)
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
             ).scalar_one_or_none()
             rider = (
-                await session.execute(select(Rider).where(Rider.id == rider_id).with_for_update())
+                await session.execute(
+                    select(Rider)
+                    .where(Rider.id == rider_id)
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
             ).scalar_one_or_none()
             offer = (
                 await session.execute(
-                    select(RiderOffer).where(RiderOffer.id == offer_id).with_for_update()
+                    select(RiderOffer)
+                    .where(RiderOffer.id == offer_id)
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
                 )
             ).scalar_one_or_none()
             if offer is None or offer.status != OfferStatus.PENDING.value:

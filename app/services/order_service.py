@@ -393,11 +393,12 @@ async def transition_order_status(
 
     elif target_status == OrderStatus.CANCELLED.value:
         released_rider_id = order.rider_id
-        # Lock Rider(s) involved in pending offers or active assignment in deterministic sorted order
-        pending_offers_peek = list(
+        # Lock Rider(s) involved in pending offers or active assignment in deterministic sorted order.
+        # Fetch scalar rider_id only so no stale RiderOffer enters the identity map before locking.
+        pending_rider_ids = list(
             (
                 await session.execute(
-                    select(RiderOffer).where(
+                    select(RiderOffer.rider_id).where(
                         RiderOffer.order_id == order.id,
                         RiderOffer.status == OfferStatus.PENDING.value,
                     )
@@ -406,13 +407,20 @@ async def transition_order_status(
             .scalars()
             .all()
         )
-        rider_ids_to_lock: set[uuid.UUID] = {o.rider_id for o in pending_offers_peek}
+        rider_ids_to_lock: set[uuid.UUID] = set(pending_rider_ids)
         if order.rider_id is not None:
             rider_ids_to_lock.add(order.rider_id)
 
         riders_map: dict[uuid.UUID, Rider] = {}
         for rid in sorted(rider_ids_to_lock, key=str):
-            r = (await session.execute(select(Rider).where(Rider.id == rid).with_for_update())).scalar_one_or_none()
+            r = (
+                await session.execute(
+                    select(Rider)
+                    .where(Rider.id == rid)
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
+            ).scalar_one_or_none()
             if r is not None:
                 riders_map[rid] = r
 
@@ -426,6 +434,7 @@ async def transition_order_status(
                         RiderOffer.status == OfferStatus.PENDING.value,
                     )
                     .with_for_update()
+                    .execution_options(populate_existing=True)
                 )
             )
             .scalars()
