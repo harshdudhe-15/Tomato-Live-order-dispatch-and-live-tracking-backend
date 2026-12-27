@@ -52,24 +52,29 @@ async def track_order(
 
     order = await get_order_with_items(session, id)
     verify_order_read_access(order, actor.role, actor.actor_id)
+    # Build snapshot & immediately release DB connection so long-lived SSE streams
+    # never pin PostgreSQL pool connections!
+    initial_snapshot = await build_tracking_snapshot(session, redis, order)
+    order_id = order.id
+    order_status = order.status
+    await session.close()
 
     settings = get_settings()
-    channel = tracking_channel(order.id)
-    stream_key = tracking_stream(order.id)
+    channel = tracking_channel(order_id)
+    stream_key = tracking_stream(order_id)
 
     async def event_generator() -> AsyncGenerator[str, None]:
         ACTIVE_TRACKING_CONNECTIONS.inc()
         pubsub = redis.pubsub(ignore_subscribe_messages=True)
         try:
-            # Subscribe BEFORE taking authoritative snapshot to avoid missing concurrent updates.
+            # Subscribe BEFORE sending snapshot; replay any gap from bounded Redis Stream.
             await pubsub.subscribe(channel)
 
-            snapshot = await build_tracking_snapshot(session, redis, order)
-            yield format_sse_event("snapshot", snapshot, event_id=f"snap-{snapshot['version']}")
+            yield format_sse_event("snapshot", initial_snapshot, event_id=f"snap-{initial_snapshot['version']}")
 
-            if order.status in (OrderStatus.DELIVERED.value, OrderStatus.CANCELLED.value):
-                terminal_evt = "delivered" if order.status == OrderStatus.DELIVERED.value else "cancelled"
-                yield format_sse_event(terminal_evt, snapshot)
+            if order_status in (OrderStatus.DELIVERED.value, OrderStatus.CANCELLED.value):
+                terminal_evt = "delivered" if order_status == OrderStatus.DELIVERED.value else "cancelled"
+                yield format_sse_event(terminal_evt, initial_snapshot)
                 return
 
             # Replay missed events from bounded Redis Stream when client sends Last-Event-ID.
@@ -87,7 +92,7 @@ async def track_order(
                             event_id=str(entry_id),
                         )
                 except Exception as exc:
-                    logger.debug("SSE stream replay skipped", extra={"order_id": str(order.id), "error": str(exc)})
+                    logger.debug("SSE stream replay skipped", extra={"order_id": str(order_id), "error": str(exc)})
 
             heartbeat_interval = max(1.0, float(settings.sse_heartbeat_seconds))
             last_heartbeat = asyncio.get_running_loop().time()

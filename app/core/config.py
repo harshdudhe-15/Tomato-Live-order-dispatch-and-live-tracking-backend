@@ -35,12 +35,17 @@ class Settings(BaseSettings):
     # Infrastructure
     database_url: str = "postgresql+asyncpg://tomato:tomato@localhost:5432/tomato"
     redis_url: str = "redis://localhost:6379/0"
-    celery_broker_url: str = "redis://localhost:6379/1"
-    celery_result_backend: str = "redis://localhost:6379/2"
+    celery_broker_url: str = ""
+    celery_result_backend: str = ""
+    celery_ignore_result: bool = True
+    celery_result_expires_seconds: int = 60
+    celery_broker_pool_limit: int = 2
+    celery_task_default_queue: str = "dispatch"
 
     db_pool_size: int = 20
     db_max_overflow: int = 20
     db_pool_recycle_seconds: int = 1800
+    db_pool_timeout_seconds: int = 15
     redis_max_connections: int = 100
 
     # Security / JWT
@@ -138,6 +143,11 @@ class Settings(BaseSettings):
     def validate_db_url(cls, value: str) -> str:
         if not value.startswith(("postgresql+asyncpg://", "postgresql://", "postgres://")):
             raise ValueError("DATABASE_URL must be a PostgreSQL URL.")
+        # Render / managed hosts inject postgres:// or postgresql://; asyncpg driver is required.
+        if value.startswith("postgres://"):
+            return "postgresql+asyncpg://" + value[len("postgres://"):]
+        if value.startswith("postgresql://"):
+            return "postgresql+asyncpg://" + value[len("postgresql://"):]
         return value
 
     @field_validator("offer_ttl_seconds", "rider_offline_seconds")
@@ -149,6 +159,8 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_production_secrets(self) -> Settings:
+        if not self.celery_broker_url.strip():
+            self.celery_broker_url = self.redis_url
         if self.app_env == "production":
             if self.jwt_secret in INSECURE_JWT_DEFAULTS or len(self.jwt_secret) < 32:
                 raise ValueError(

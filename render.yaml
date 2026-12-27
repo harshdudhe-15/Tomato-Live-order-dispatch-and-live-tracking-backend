@@ -1,0 +1,141 @@
+# Render Free-Tier Blueprint Specification (₹0 / month)
+# Resources: 1 Docker Web Service + 1 Free Postgres + 1 Free Key Value (Valkey/Redis-compatible)
+# All resources deployed in Singapore region for lowest latency over private networking.
+#
+# Official Blueprint spec: https://render.com/docs/blueprint-spec
+
+services:
+  # 1. Combined API + Outbox Relay + Celery Worker + Beat Scheduler (512 MB RAM, 0.1 CPU)
+  - type: web
+    name: tomato-live-api
+    runtime: docker
+    plan: free
+    region: singapore
+    branch: main
+    dockerfilePath: ./Dockerfile.render
+    dockerContext: .
+    healthCheckPath: /health/ready
+    autoDeploy: true
+    envVars:
+      - key: APP_NAME
+        value: Tomato Live
+      - key: APP_ENV
+        value: production
+      - key: DEBUG
+        value: "false"
+      - key: PORT
+        value: "10000"
+      - key: LOG_LEVEL
+        value: INFO
+
+      # Linked internal private-network connections (auto-normalized to postgresql+asyncpg:// in config.py)
+      - key: DATABASE_URL
+        fromDatabase:
+          name: tomato-live-db
+          property: connectionString
+      - key: REDIS_URL
+        fromService:
+          type: keyvalue
+          name: tomato-live-redis
+          property: connectionString
+      - key: CELERY_BROKER_URL
+        fromService:
+          type: keyvalue
+          name: tomato-live-redis
+          property: connectionString
+      - key: CELERY_RESULT_BACKEND
+        value: ""
+      - key: CELERY_IGNORE_RESULT
+        value: "true"
+      - key: CELERY_RESULT_EXPIRES_SECONDS
+        value: "60"
+      - key: CELERY_BROKER_POOL_LIMIT
+        value: "2"
+      - key: CELERY_CONCURRENCY
+        value: "1"
+
+      # Tuned connection pools (SSE no longer holds DB connections!)
+      - key: DB_POOL_SIZE
+        value: "8"
+      - key: DB_MAX_OVERFLOW
+        value: "12"
+      - key: DB_POOL_TIMEOUT_SECONDS
+        value: "15"
+      - key: REDIS_MAX_CONNECTIONS
+        value: "20"
+      - key: SSE_STREAM_MAX_LEN
+        value: "50"
+      - key: SSE_HEARTBEAT_SECONDS
+        value: "15"
+
+      # Security & mandatory evaluator settings
+      - key: JWT_SECRET
+        generateValue: true
+      - key: JWT_ALGORITHM
+        value: HS256
+      - key: JWT_ACCESS_TOKEN_EXPIRE_MINUTES
+        value: "1440"
+      - key: ENABLE_EVAL_ENDPOINTS
+        value: "true"
+      - key: PAYMENT_WEBHOOK_SECRET
+        value: whsec_aiopen_r2_test
+      - key: WEBHOOK_TOLERANCE_SECONDS
+        value: "300"
+
+      # Dispatch & presence settings (optimized polling for 0.1 CPU without breaking 30s/60s rules)
+      - key: DISPATCH_RADIUS_KM
+        value: "5.0"
+      - key: OFFER_TTL_SECONDS
+        value: "30"
+      - key: DISPATCH_RETRY_SECONDS
+        value: "5"
+      - key: RIDER_OFFLINE_SECONDS
+        value: "60"
+      - key: OUTBOX_POLL_INTERVAL_SECONDS
+        value: "1.0"
+      - key: OFFER_EXPIRY_SWEEP_INTERVAL_SECONDS
+        value: "3"
+      - key: DISPATCH_RECONCILE_INTERVAL_SECONDS
+        value: "5"
+      - key: OFFLINE_SWEEP_INTERVAL_SECONDS
+        value: "10"
+
+      # Bonus features
+      - key: ENABLE_BATCHING
+        value: "true"
+      - key: ENABLE_SURGE
+        value: "true"
+      - key: ENABLE_RATE_LIMITING
+        value: "true"
+      - key: RATE_LIMIT_FAIL_OPEN
+        value: "true"
+
+      # AI support (configure GEMINI_API_KEY manually in Render Dashboard — never commit keys)
+      - key: AI_PROVIDER
+        value: gemini
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_MODEL
+        value: gemini-2.5-flash
+      - key: AI_TIMEOUT_SECONDS
+        value: "10"
+
+      # CORS (configure frontend origin if needed)
+      - key: CORS_ALLOWED_ORIGINS
+        value: ""
+
+  # 2. Free Render Key Value (Valkey/Redis-compatible, ~25 MB RAM, 50 max connections)
+  - type: keyvalue
+    name: tomato-live-redis
+    plan: free
+    region: singapore
+    maxmemoryPolicy: noeviction
+    ipAllowList: [] # Internal private-network access only
+
+# 3. Free Render Postgres (expires after 30 days on free tier)
+databases:
+  - name: tomato-live-db
+    plan: free
+    region: singapore
+    databaseName: tomato
+    user: tomato

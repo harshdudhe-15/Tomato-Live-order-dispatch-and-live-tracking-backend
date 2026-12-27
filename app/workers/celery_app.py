@@ -6,10 +6,14 @@ from app.core.config import get_settings
 
 settings = get_settings()
 
+result_backend = settings.celery_result_backend.strip() or None
+if settings.celery_ignore_result:
+    result_backend = None
+
 celery_app = Celery(
     "tomato_live",
     broker=settings.celery_broker_url,
-    backend=settings.celery_result_backend,
+    backend=result_backend,
     include=[
         "app.workers.dispatch_tasks",
         "app.workers.maintenance_tasks",
@@ -25,7 +29,18 @@ celery_app.conf.update(
     enable_utc=True,
     task_acks_late=True,
     task_reject_on_worker_lost=True,
+    task_ignore_result=settings.celery_ignore_result,
+    result_expires=settings.celery_result_expires_seconds,
     worker_prefetch_multiplier=1,
+    worker_send_task_events=False,
+    task_send_sent_event=False,
+    broker_pool_limit=settings.celery_broker_pool_limit,
+    broker_transport_options={
+        "visibility_timeout": 300,
+        "fanout_prefix": True,
+        "fanout_patterns": True,
+        "global_keyprefix": "celery:",
+    },
     task_soft_time_limit=25,
     task_time_limit=30,
     broker_connection_retry_on_startup=True,

@@ -131,7 +131,17 @@ Services:
 - Swagger UI: `http://localhost:8000/docs`
 - Health / Readiness: `http://localhost:8000/health/ready`
 
-### Separate Process Commands (Production / Railway)
+### Render Free-Tier Blueprint (₹0 / month)
+The repository includes a Render-specific free-tier deployment setup (`render.yaml`, `Dockerfile.render`, `scripts/start-render.sh`, `scripts/recover_on_startup.py`, `requirements.render.txt`, `.env.render.example`) that leaves local `docker-compose.yml` untouched:
+
+- **3 Free Resources (Singapore region)**:
+  1. `tomato-live-api` — Docker Web Service (`512 MB RAM`, `0.1 CPU`), supervising `outbox-relay`, combined `celery worker + beat --pool=solo`, and single-worker `uvicorn` on `${PORT:-10000}`.
+  2. `tomato-live-db` — Free Render PostgreSQL (durable source of truth; expires after 30 days).
+  3. `tomato-live-redis` — Free Render Key Value / Valkey (~`25 MB RAM`, `50` max connections, `noeviction`, private networking only).
+- **Mandatory Evaluation Settings**: `ENABLE_EVAL_ENDPOINTS=true`, `PAYMENT_WEBHOOK_SECRET=whsec_aiopen_r2_test`, auto-generated `JWT_SECRET`, and `GEMINI_API_KEY` set manually in the Render Dashboard (`sync: false`).
+- **Full guide & measured free-tier limits**: [docs/RENDER_DEPLOYMENT.md](docs/RENDER_DEPLOYMENT.md).
+
+### Separate Process Commands (Production / Multi-Service)
 1. **Migrate**: `alembic upgrade head`
 2. **API**: `uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000} --proxy-headers --timeout-keep-alive 75`
 3. **Worker**: `celery -A app.workers.celery_app:celery_app worker --loglevel=info -Q dispatch,maintenance --concurrency=4`

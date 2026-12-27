@@ -297,9 +297,13 @@ async def run_simulation(args: argparse.Namespace) -> dict[str, Any]:
                 "total": 250.0,
             }
             c_headers = {"Authorization": f"Bearer {cust['token']}", "Idempotency-Key": idem_key}
-            t0 = time.perf_counter()
-            r = await client.post("/api/orders", json=payload, headers=c_headers)
-            metrics.api_latencies_ms.append((time.perf_counter() - t0) * 1000.0)
+            try:
+                t0 = time.perf_counter()
+                r = await client.post("/api/orders", json=payload, headers=c_headers)
+                metrics.api_latencies_ms.append((time.perf_counter() - t0) * 1000.0)
+            except Exception as exc:
+                metrics.record_error(f"create order exc: {type(exc).__name__}")
+                return
             if r.status_code not in (200, 201):
                 metrics.record_error(f"create order {r.status_code}: {r.text[:120]}")
                 return
@@ -307,55 +311,59 @@ async def run_simulation(args: argparse.Namespace) -> dict[str, Any]:
             oid = order["id"]
             metrics.orders_created += 1
 
-            # Optional duplicate order creation test
-            if args.duplicate_orders and i % 20 == 0:
-                dup = await client.post("/api/orders", json=payload, headers=c_headers)
-                if dup.status_code in (200, 201) and dup.json().get("id") == oid:
-                    metrics.duplicate_order_replays_ok += 1
+            try:
+                # Optional duplicate order creation test
+                if args.duplicate_orders and i % 20 == 0:
+                    dup = await client.post("/api/orders", json=payload, headers=c_headers)
+                    if dup.status_code in (200, 201) and dup.json().get("id") == oid:
+                        metrics.duplicate_order_replays_ok += 1
 
-            # Optional forged webhook test
-            if args.forged_webhooks and i % 25 == 0:
-                forged = await _send_payment(oid, 250.0, forged=True)
-                if forged.status_code == 401:
-                    metrics.forged_webhooks_rejected += 1
+                # Optional forged webhook test
+                if args.forged_webhooks and i % 25 == 0:
+                    forged = await _send_payment(oid, 250.0, forged=True)
+                    if forged.status_code == 401:
+                        metrics.forged_webhooks_rejected += 1
 
-            # Pay order
-            evt_id = f"evt_sim_{uuid.uuid4().hex}"
-            pay = await _send_payment(oid, 250.0, evt_id=evt_id)
-            if pay.status_code == 200:
-                metrics.orders_paid += 1
-            else:
-                metrics.record_error(f"payment {pay.status_code}: {pay.text[:120]}")
-                return
+                # Pay order
+                evt_id = f"evt_sim_{uuid.uuid4().hex}"
+                pay = await _send_payment(oid, 250.0, evt_id=evt_id)
+                if pay.status_code == 200:
+                    metrics.orders_paid += 1
+                else:
+                    metrics.record_error(f"payment {pay.status_code}: {pay.text[:120]}")
+                    return
 
-            if args.duplicate_webhooks and i % 20 == 0:
-                dup_pay = await _send_payment(oid, 250.0, evt_id=evt_id)
-                if dup_pay.status_code == 200 and dup_pay.json().get("duplicate") is True:
-                    metrics.duplicate_webhook_replays_ok += 1
+                if args.duplicate_webhooks and i % 20 == 0:
+                    dup_pay = await _send_payment(oid, 250.0, evt_id=evt_id)
+                    if dup_pay.status_code == 200 and dup_pay.json().get("duplicate") is True:
+                        metrics.duplicate_webhook_replays_ok += 1
 
-            order_meta[oid] = {
-                "delivery_lat": d_lat,
-                "delivery_lng": d_lng,
-                "target_lat": near_lat,
-                "target_lng": near_lng,
-                "picked_up": False,
-                "delivered": False,
-            }
+                order_meta[oid] = {
+                    "delivery_lat": d_lat,
+                    "delivery_lng": d_lng,
+                    "target_lat": near_lat,
+                    "target_lng": near_lng,
+                    "picked_up": False,
+                    "delivered": False,
+                }
 
-            r_headers = {"Authorization": f"Bearer {rest_tokens[rest['id']]}"}
-            acc = await client.post(f"/api/orders/{oid}/status", json={"status": "ACCEPTED"}, headers=r_headers)
-            if acc.status_code == 200:
-                metrics.orders_accepted += 1
-            else:
-                metrics.record_error(f"accept {acc.status_code}: {acc.text[:120]}")
-                return
+                r_headers = {"Authorization": f"Bearer {rest_tokens[rest['id']]}"}
+                acc = await client.post(f"/api/orders/{oid}/status", json={"status": "ACCEPTED"}, headers=r_headers)
+                if acc.status_code == 200:
+                    metrics.orders_accepted += 1
+                else:
+                    metrics.record_error(f"accept {acc.status_code}: {acc.text[:120]}")
+                    return
 
-            ready = await client.post(f"/api/orders/{oid}/status", json={"status": "READY"}, headers=r_headers)
-            if ready.status_code == 200:
-                metrics.orders_ready += 1
-                order_ready_ts[oid] = time.time()
-            else:
-                metrics.record_error(f"ready {ready.status_code}: {ready.text[:120]}")
+                ready = await client.post(f"/api/orders/{oid}/status", json={"status": "READY"}, headers=r_headers)
+                if ready.status_code == 200:
+                    metrics.orders_ready += 1
+                    order_ready_ts[oid] = time.time()
+                else:
+                    metrics.record_error(f"ready {ready.status_code}: {ready.text[:120]}")
+                    return
+            except Exception as exc:
+                metrics.record_error(f"order lifecycle exc: {type(exc).__name__}")
                 return
 
             # Sample SSE tracking subscriptions

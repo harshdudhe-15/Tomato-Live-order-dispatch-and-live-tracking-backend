@@ -1,0 +1,38 @@
+FROM python:3.12-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PYTHONMALLOC=malloc \
+    PYTHONPATH=/app \
+    PORT=10000
+
+WORKDIR /app
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    curl \
+    libpq5 \
+    && rm -rf /var/lib/apt/lists/*
+
+# Runtime-only dependencies (excludes pytest, pytest-cov, ruff to reduce RAM & image size)
+COPY requirements.render.txt .
+RUN pip install --no-cache-dir -r requirements.render.txt
+
+RUN useradd --create-home --shell /bin/bash tomato
+COPY --chown=tomato:tomato app ./app
+COPY --chown=tomato:tomato migrations ./migrations
+COPY --chown=tomato:tomato alembic.ini ./alembic.ini
+COPY --chown=tomato:tomato scripts/start-render.sh ./scripts/start-render.sh
+COPY --chown=tomato:tomato scripts/recover_on_startup.py ./scripts/recover_on_startup.py
+
+RUN sed -i 's/\r$//' /app/scripts/start-render.sh \
+    && chmod +x /app/scripts/start-render.sh
+
+USER tomato
+
+EXPOSE 10000
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
+    CMD curl -fsS "http://127.0.0.1:${PORT:-10000}/health/ready" || exit 1
+
+CMD ["/app/scripts/start-render.sh"]
