@@ -8,11 +8,11 @@ import uuid
 
 from app.core.config import get_settings
 from app.core.logging import configure_logging, get_logger
-from app.db.session import create_worker_session
+from app.db.worker_runtime import close_worker_runtime, run_in_worker_loop, worker_session
 from app.services.outbox_service import (
     claim_outbox_batch,
     mark_outbox_failed,
-    mark_outbox_published,
+    mark_outbox_published_bulk,
 )
 from app.workers.celery_app import celery_app
 from app.workers.dispatch_tasks import dispatch_order_task, trigger_waiting_dispatch_task
@@ -44,15 +44,14 @@ def _publish_event(event_type: str, aggregate_id: str, payload: dict) -> None:
 
 async def relay_batch_once(worker_id: str | None = None) -> dict[str, int]:
     wid = worker_id or f"{socket.gethostname()}-{os.getpid()}-{uuid.uuid4().hex[:6]}"
-    published = 0
+    published_ids: list[uuid.UUID] = []
     failed = 0
-    async with create_worker_session() as session:
+    async with worker_session() as session:
         events = await claim_outbox_batch(session, worker_id=wid)
         for event in events:
             try:
                 _publish_event(event.event_type, str(event.aggregate_id), event.payload or {})
-                await mark_outbox_published(session, event.id)
-                published += 1
+                published_ids.append(event.id)
             except Exception as exc:
                 logger.error(
                     "Failed to publish outbox event",
@@ -64,12 +63,15 @@ async def relay_batch_once(worker_id: str | None = None) -> dict[str, int]:
                 )
                 await mark_outbox_failed(session, event.id, event.attempts, str(exc))
                 failed += 1
-    return {"published": published, "failed": failed}
+        # Single batched UPDATE & COMMIT for all published events in this claim
+        if published_ids:
+            await mark_outbox_published_bulk(session, published_ids)
+    return {"published": len(published_ids), "failed": failed}
 
 
 @celery_app.task(name="app.workers.outbox_tasks.relay_outbox_once")
 def relay_outbox_once() -> dict[str, int]:
-    return asyncio.run(relay_batch_once())
+    return run_in_worker_loop(relay_batch_once())
 
 
 async def run_relay_loop() -> None:
@@ -78,18 +80,34 @@ async def run_relay_loop() -> None:
     signal.signal(signal.SIGTERM, _handle_stop)
     signal.signal(signal.SIGINT, _handle_stop)
     worker_id = f"relay-{socket.gethostname()}-{os.getpid()}"
-    interval = max(0.25, float(settings.outbox_poll_interval_seconds))
-    logger.info("Outbox relay started", extra={"worker_id": worker_id, "poll_interval_seconds": interval})
+    base_interval = max(0.25, float(settings.outbox_poll_interval_seconds))
+    burst_interval = 0.25
+    max_idle_interval = min(2.0, base_interval * 1.5)
+    current_interval = base_interval
+    idle_cycles = 0
+    logger.info(
+        "Outbox relay started",
+        extra={"worker_id": worker_id, "poll_interval_seconds": base_interval},
+    )
 
-    while _running:
-        try:
-            stats = await relay_batch_once(worker_id=worker_id)
-            if stats["published"] or stats["failed"]:
-                logger.info("Outbox relay batch processed", extra=stats)
-        except Exception as exc:
-            logger.error("Outbox relay loop error", extra={"error": str(exc)})
-        await asyncio.sleep(interval)
+    try:
+        while _running:
+            try:
+                stats = await relay_batch_once(worker_id=worker_id)
+                if stats["published"] or stats["failed"]:
+                    idle_cycles = 0
+                    current_interval = burst_interval
+                    logger.info("Outbox relay batch processed", extra=stats)
+                else:
+                    idle_cycles += 1
+                    current_interval = max_idle_interval if idle_cycles >= 10 else base_interval
+            except Exception as exc:
+                current_interval = base_interval
+                logger.error("Outbox relay loop error", extra={"error": str(exc)})
+            await asyncio.sleep(current_interval)
+    finally:
+        close_worker_runtime()
 
 
 if __name__ == "__main__":
-    asyncio.run(run_relay_loop())
+    run_in_worker_loop(run_relay_loop())

@@ -34,12 +34,14 @@ RIDERS_LAST_SEEN_KEY = "riders:last_seen"
 # Atomic Redis Lua script for rider location ingestion:
 # - Rejects older client-timestamped pings from overwriting newer state.
 # - Updates GEO index, latest location hash, 60s presence TTL, and last_seen ZSET.
-# - Returns {updated(1|0), prev_smoothed_speed_or_empty}.
+# - Reads rider's active order IDs in the SAME round trip (1 RTT for idle pings!).
+# - Returns {updated(1|0), prev_smoothed_speed_or_empty, active_order_ids_table}.
 INGEST_LOCATION_LUA = """
 local geo_key = KEYS[1]
 local loc_key = KEYS[2]
 local presence_key = KEYS[3]
 local last_seen_key = KEYS[4]
+local active_orders_key = KEYS[5]
 
 local rider_id = ARGV[1]
 local lng = ARGV[2]
@@ -58,7 +60,7 @@ local max_speed = tonumber(ARGV[13])
 local existing_client_ts = redis.call('HGET', loc_key, 'client_ts')
 if existing_client_ts and client_ts < tonumber(existing_client_ts) then
     -- Stale ping: do not overwrite newer coordinates, still return current presence.
-    return {0, redis.call('HGET', loc_key, 'smoothed_speed') or ''}
+    return {0, redis.call('HGET', loc_key, 'smoothed_speed') or '', {}}
 end
 
 local prev_smoothed = tonumber(redis.call('HGET', loc_key, 'smoothed_speed'))
@@ -92,7 +94,8 @@ redis.call(
 redis.call('EXPIRE', loc_key, math.max(presence_ttl * 5, 300))
 redis.call('SET', presence_key, '1', 'EX', presence_ttl)
 redis.call('ZADD', last_seen_key, server_ts, rider_id)
-return {1, string.format('%.2f', smoothed)}
+local active_orders = redis.call('SMEMBERS', active_orders_key)
+return {1, string.format('%.2f', smoothed), active_orders}
 """
 
 # Race-safe stale rider removal: only removes GEO entry & last_seen entry if the
@@ -159,11 +162,12 @@ async def seed_rider_location(
         Awaitable[Any],
         redis.eval(
             INGEST_LOCATION_LUA,
-            4,
+            5,
             GEO_RIDERS_KEY,
             f"{RIDER_LOCATION_PREFIX}{rid}",
             f"{RIDER_PRESENCE_PREFIX}{rid}",
             RIDERS_LAST_SEEN_KEY,
+            rider_active_orders_key(rid),
             rid,
             str(lng),
             str(lat),
@@ -243,11 +247,12 @@ async def ingest_rider_location(
             Awaitable[Any],
             redis.eval(
                 INGEST_LOCATION_LUA,
-                4,
+                5,
                 GEO_RIDERS_KEY,
                 f"{RIDER_LOCATION_PREFIX}{rid}",
                 f"{RIDER_PRESENCE_PREFIX}{rid}",
                 RIDERS_LAST_SEEN_KEY,
+                rider_active_orders_key(rid),
                 rid,
                 str(lng),
                 str(lat),
@@ -265,83 +270,75 @@ async def ingest_rider_location(
         )
         updated = int(res[0]) == 1
         smoothed_speed = float(res[1]) if res[1] else smooth_speed(None, speed)
+        active_order_ids = {str(x) for x in res[2]} if len(res) > 2 and res[2] else set()
     except Exception as exc:
         logger.error("Redis error during location ingestion", extra={"rider_id": rid, "error": str(exc)})
         raise DependencyUnavailableError("Location service temporarily unavailable.") from exc
 
     notified = 0
-    if updated:
-        # Mark rider online in DB ONLY if they were previously marked offline (rare transition).
-        # Normal pings do NOT write to PostgreSQL.
-        active_order_ids: set[str] = set()
-        try:
-            cached = await cast(Awaitable[set[str]], redis.smembers(rider_active_orders_key(rid)))
-            active_order_ids = {str(x) for x in cached} if cached else set()
-        except Exception:
-            active_order_ids = set()
-
-        if active_order_ids:
-            parsed_ids = []
-            for oid in active_order_ids:
-                try:
-                    parsed_ids.append(uuid.UUID(oid))
-                except ValueError:
-                    continue
-            if parsed_ids:
-                orders = list(
-                    (
-                        await session.execute(
-                            select(Order).where(
-                                Order.id.in_(parsed_ids),
-                                Order.rider_id == rider_id,
-                                Order.status.in_([OrderStatus.READY.value, OrderStatus.PICKED_UP.value]),
-                            )
+    if updated and active_order_ids:
+        # Normal idle GPS pings perform ZERO PostgreSQL queries and 1 Redis round trip.
+        parsed_ids = []
+        for oid in active_order_ids:
+            try:
+                parsed_ids.append(uuid.UUID(oid))
+            except ValueError:
+                continue
+        if parsed_ids:
+            orders = list(
+                (
+                    await session.execute(
+                        select(Order).where(
+                            Order.id.in_(parsed_ids),
+                            Order.rider_id == rider_id,
+                            Order.status.in_([OrderStatus.READY.value, OrderStatus.PICKED_UP.value]),
                         )
                     )
-                    .scalars()
-                    .all()
                 )
-                batch_ids = {o.batch_id for o in orders if o.batch_id is not None}
-                batches: dict[uuid.UUID, DeliveryBatch] = {}
-                if batch_ids:
-                    for b in (
-                        await session.execute(
-                            select(DeliveryBatch).where(DeliveryBatch.id.in_(batch_ids))
-                        )
-                    ).scalars().all():
-                        batches[b.id] = b
-
-                for order in orders:
-                    b_stops = batches[order.batch_id].route_stops if order.batch_id in batches else None
-                    eta = calculate_order_eta(
-                        order_status=order.status,
-                        pickup_lat=order.pickup_latitude,
-                        pickup_lng=order.pickup_longitude,
-                        delivery_lat=order.delivery_latitude,
-                        delivery_lng=order.delivery_longitude,
-                        rider_lat=lat,
-                        rider_lng=lng,
-                        rider_speed_kmh=smoothed_speed,
-                        batch_stops=b_stops,
-                        order_id=str(order.id),
+                .scalars()
+                .all()
+            )
+            batch_ids = {o.batch_id for o in orders if o.batch_id is not None}
+            batches: dict[uuid.UUID, DeliveryBatch] = {}
+            if batch_ids:
+                for b in (
+                    await session.execute(
+                        select(DeliveryBatch).where(DeliveryBatch.id.in_(batch_ids))
                     )
-                    payload = {
-                        "order_id": str(order.id),
-                        "status": order.status,
-                        "rider_id": rid,
-                        "rider_location": {"lat": lat, "lng": lng},
-                        "rider_online": True,
-                        "speed_kmh": smoothed_speed,
-                        "heading": heading,
-                        "eta_seconds": eta.eta_seconds,
-                        "estimated_delivery_at": eta.estimated_delivery_at,
-                        "distance_remaining_km": eta.distance_remaining_km,
-                        "tracking_phase": tracking_phase_for_order(order.status, rider_id, True),
-                        "timestamp": server_iso,
-                        "version": order.version,
-                    }
-                    await publish_tracking_event(redis, order.id, "tracking", payload)
-                    notified += 1
+                ).scalars().all():
+                    batches[b.id] = b
+
+            for order in orders:
+                b_stops = batches[order.batch_id].route_stops if order.batch_id in batches else None
+                eta = calculate_order_eta(
+                    order_status=order.status,
+                    pickup_lat=order.pickup_latitude,
+                    pickup_lng=order.pickup_longitude,
+                    delivery_lat=order.delivery_latitude,
+                    delivery_lng=order.delivery_longitude,
+                    rider_lat=lat,
+                    rider_lng=lng,
+                    rider_speed_kmh=smoothed_speed,
+                    batch_stops=b_stops,
+                    order_id=str(order.id),
+                )
+                payload = {
+                    "order_id": str(order.id),
+                    "status": order.status,
+                    "rider_id": rid,
+                    "rider_location": {"lat": lat, "lng": lng},
+                    "rider_online": True,
+                    "speed_kmh": smoothed_speed,
+                    "heading": heading,
+                    "eta_seconds": eta.eta_seconds,
+                    "estimated_delivery_at": eta.estimated_delivery_at,
+                    "distance_remaining_km": eta.distance_remaining_km,
+                    "tracking_phase": tracking_phase_for_order(order.status, rider_id, True),
+                    "timestamp": server_iso,
+                    "version": order.version,
+                }
+                await publish_tracking_event(redis, order.id, "tracking", payload)
+                notified += 1
 
     return {
         "rider_id": rid,

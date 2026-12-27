@@ -13,11 +13,13 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from sqlalchemy.pool import NullPool
 
 import app.models  # noqa: F401
+from app.api.dependencies import invalidate_actor_cache
 from app.core.config import get_settings
 from app.db.base import Base
 from app.db.redis import get_redis
 from app.db.session import get_db
 from app.main import create_app
+from app.services.surge_service import invalidate_surge_cache
 
 TEST_DB_URL = os.getenv(
     "TEST_DATABASE_URL",
@@ -80,6 +82,8 @@ async def client(pg_engine, clean_redis: Redis):
     os.environ["ENABLE_EVAL_ENDPOINTS"] = "true"
     os.environ["PAYMENT_WEBHOOK_SECRET"] = "whsec_aiopen_r2_test"
     get_settings.cache_clear()
+    invalidate_actor_cache()
+    invalidate_surge_cache()
 
     factory = async_sessionmaker(pg_engine, class_=AsyncSession, expire_on_commit=False, autoflush=False)
 

@@ -11,6 +11,7 @@ set -Eeuo pipefail
 
 export PYTHONPATH="/app"
 export PORT="${PORT:-10000}"
+export CELERY_POOL="${CELERY_POOL:-solo}"
 export CELERY_CONCURRENCY="${CELERY_CONCURRENCY:-1}"
 export CELERY_LOGLEVEL="${CELERY_LOGLEVEL:-warning}"
 export UVICORN_LOGLEVEL="${UVICORN_LOGLEVEL:-info}"
@@ -86,9 +87,9 @@ PIDS+=($!)
 NAMES+=("outbox-relay")
 
 # 6. Start Celery worker + embedded Beat scheduler in ONE Python process to fit 512MB RAM
-log "Starting Celery worker + Beat (pool=solo, concurrency=${CELERY_CONCURRENCY})..."
+log "Starting Celery worker + Beat (pool=${CELERY_POOL}, concurrency=${CELERY_CONCURRENCY})..."
 celery -A app.workers.celery_app:celery_app worker \
-  --pool=solo \
+  --pool="${CELERY_POOL}" \
   --concurrency="${CELERY_CONCURRENCY}" \
   --loglevel="${CELERY_LOGLEVEL}" \
   --without-heartbeat \

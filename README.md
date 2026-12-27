@@ -168,6 +168,7 @@ The repository includes a Render-specific free-tier deployment setup (`render.ya
   2. `tomato-live-db` — Free Render PostgreSQL (durable source of truth; expires after 30 days).
   3. `tomato-live-redis` — Free Render Key Value / Valkey (~`25 MB RAM`, `50` max connections, `noeviction`, private networking only).
 - **Mandatory Evaluation Settings**: `ENABLE_EVAL_ENDPOINTS=true`, `PAYMENT_WEBHOOK_SECRET=whsec_aiopen_r2_test`, auto-generated `JWT_SECRET`, and `GEMINI_API_KEY` set manually in the Render Dashboard (`sync: false`).
+- **Performance Optimizations (512 MB / Free Tier)**: Thread-local pooled `worker_runtime` (eliminating per-task `NullPool` churn), shared 1-connection `TrackingHub` (`PSUBSCRIBE` multiplexer for all SSE clients), reconciliation queue-storm backpressure (`NOT EXISTS` + `LLEN >= 50` guard), 5s TTL surge & auth caches, single-RTT Lua GPS ingestion, batched outbox updates, and partial indexes (`0002_perf_indexes`). Under local `512 MB / 1.0 CPU` (`100 riders / 300 orders / 120s`, `+45s` drain, `10` SSE), deliveries improved **6.25×** (`28 → 175`), avg dispatch latency improved **1.80×** (`87.9s → 48.9s`), outbox duplicates dropped **79.2%** (`1,823 → 379`), HTTP errors dropped to **`0`**, and invariant violations stayed **`0`**.
 - **Full guide & measured free-tier limits**: [docs/RENDER_DEPLOYMENT.md](docs/RENDER_DEPLOYMENT.md).
 
 ### Separate Process Commands (Production / Multi-Service)

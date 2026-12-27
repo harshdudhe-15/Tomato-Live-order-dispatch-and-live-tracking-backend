@@ -91,6 +91,23 @@ async def mark_outbox_published(session: AsyncSession, event_id: uuid.UUID) -> N
     await session.commit()
 
 
+async def mark_outbox_published_bulk(session: AsyncSession, event_ids: list[uuid.UUID]) -> None:
+    """Mark a batch of published outbox events in ONE SQL UPDATE & commit."""
+    if not event_ids:
+        return
+    await session.execute(
+        update(OutboxEvent)
+        .where(OutboxEvent.id.in_(event_ids))
+        .values(
+            published_at=func.now(),
+            locked_by=None,
+            locked_at=None,
+            last_error=None,
+        )
+    )
+    await session.commit()
+
+
 async def mark_outbox_failed(
     session: AsyncSession, event_id: uuid.UUID, attempts: int, error_message: str
 ) -> None:

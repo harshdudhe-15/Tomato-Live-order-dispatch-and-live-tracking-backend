@@ -1,12 +1,11 @@
 from __future__ import annotations
 
-import asyncio
+import time
 import uuid
 from typing import Any
 
 from app.core.logging import get_logger, order_id_var, task_id_var
-from app.db.redis import create_worker_redis
-from app.db.session import create_worker_session
+from app.db.worker_runtime import run_in_worker_loop, worker_redis, worker_session
 from app.services.dispatch_service import dispatch_order, reconcile_waiting_ready_orders
 from app.workers.celery_app import celery_app
 
@@ -15,12 +14,17 @@ logger = get_logger(__name__)
 
 async def _dispatch_order_async(order_id_str: str) -> dict[str, Any]:
     oid = uuid.UUID(order_id_str)
-    async with create_worker_session() as session, create_worker_redis() as redis:
-        return await dispatch_order(session, redis, oid)
+    t0 = time.perf_counter()
+    redis = worker_redis()
+    async with worker_session() as session:
+        res = await dispatch_order(session, redis, oid)
+    res["exec_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+    return res
 
 
 async def _dispatch_for_freed_rider_async() -> dict[str, Any]:
-    async with create_worker_session() as session, create_worker_redis() as redis:
+    redis = worker_redis()
+    async with worker_session() as session:
         enqueued = await reconcile_waiting_ready_orders(session, redis, limit=25)
         dispatched = []
         for oid_str in enqueued[:5]:
@@ -41,11 +45,15 @@ async def _dispatch_for_freed_rider_async() -> dict[str, Any]:
 def dispatch_order_task(self, order_id: str) -> dict[str, Any]:
     task_id_var.set(self.request.id)
     order_id_var.set(order_id)
-    logger.info("Executing dispatch_order_task", extra={"event_type": "dispatch_task_start", "order_id": order_id})
-    result = asyncio.run(_dispatch_order_async(order_id))
+    result = run_in_worker_loop(_dispatch_order_async(order_id))
     logger.info(
         "Completed dispatch_order_task",
-        extra={"event_type": "dispatch_task_done", "order_id": order_id, "dispatched": result.get("dispatched")},
+        extra={
+            "event_type": "dispatch_task_done",
+            "order_id": order_id,
+            "dispatched": result.get("dispatched"),
+            "exec_ms": result.get("exec_ms"),
+        },
     )
     return result
 
@@ -59,4 +67,4 @@ def dispatch_order_task(self, order_id: str) -> dict[str, Any]:
 )
 def trigger_waiting_dispatch_task(self, rider_id: str | None = None) -> dict[str, Any]:
     task_id_var.set(self.request.id)
-    return asyncio.run(_dispatch_for_freed_rider_async())
+    return run_in_worker_loop(_dispatch_for_freed_rider_async())

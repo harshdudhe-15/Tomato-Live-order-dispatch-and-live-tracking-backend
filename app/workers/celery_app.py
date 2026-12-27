@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 from celery import Celery
+from celery.signals import worker_process_shutdown
 
 from app.core.config import get_settings
+from app.db.worker_runtime import close_worker_runtime
 
 settings = get_settings()
 
@@ -65,11 +67,16 @@ celery_app.conf.update(
         },
         "reconcile-rider-capacity": {
             "task": "app.workers.maintenance_tasks.reconcile_capacities",
-            "schedule": 30.0,
+            "schedule": 60.0,
         },
         "reconcile-outbox-backlog": {
             "task": "app.workers.outbox_tasks.relay_outbox_once",
-            "schedule": 5.0,
+            "schedule": 30.0,
         },
     },
 )
+
+
+@worker_process_shutdown.connect
+def _on_worker_shutdown(**kwargs) -> None:
+    close_worker_runtime()

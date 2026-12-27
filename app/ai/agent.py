@@ -17,6 +17,19 @@ from app.models import Order
 
 logger = get_logger(__name__)
 
+# Reuse genai.Client instances per API key to preserve HTTPS/TLS connections across requests
+_client_cache: dict[str, Any] = {}
+
+
+def _get_genai_client(api_key: str) -> Any:
+    client = _client_cache.get(api_key)
+    if client is None:
+        from google import genai
+
+        client = genai.Client(api_key=api_key)
+        _client_cache[api_key] = client
+    return client
+
 # Gemini function declarations for native tool calling
 GEMINI_TOOL_SCHEMAS = [
     {
@@ -136,7 +149,6 @@ async def _run_gemini_tool_calling(
     if not model_name:
         return None, "missing_model"
 
-    from google import genai
     from google.genai import types
 
     logger.info(
@@ -150,7 +162,7 @@ async def _run_gemini_tool_calling(
         },
     )
 
-    client = genai.Client(api_key=api_key)
+    client = _get_genai_client(api_key)
     tool = types.Tool(
         function_declarations=[
             types.FunctionDeclaration(

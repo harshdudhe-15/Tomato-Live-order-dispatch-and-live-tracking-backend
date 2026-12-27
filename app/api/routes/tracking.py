@@ -22,7 +22,7 @@ from app.services.order_service import get_order_with_items, verify_order_read_a
 from app.services.tracking_service import (
     build_tracking_snapshot,
     format_sse_event,
-    tracking_channel,
+    get_tracking_hub,
     tracking_stream,
 )
 
@@ -60,16 +60,14 @@ async def track_order(
     await session.close()
 
     settings = get_settings()
-    channel = tracking_channel(order_id)
     stream_key = tracking_stream(order_id)
+    hub = get_tracking_hub()
 
     async def event_generator() -> AsyncGenerator[str, None]:
         ACTIVE_TRACKING_CONNECTIONS.inc()
-        pubsub = redis.pubsub(ignore_subscribe_messages=True)
+        # Register on the shared 1-connection PSUBSCRIBE hub BEFORE sending snapshot.
+        queue = hub.subscribe(redis, order_id)
         try:
-            # Subscribe BEFORE sending snapshot; replay any gap from bounded Redis Stream.
-            await pubsub.subscribe(channel)
-
             yield format_sse_event("snapshot", initial_snapshot, event_id=f"snap-{initial_snapshot['version']}")
 
             if order_status in (OrderStatus.DELIVERED.value, OrderStatus.CANCELLED.value):
@@ -101,11 +99,14 @@ async def track_order(
                 if await request.is_disconnected():
                     break
 
-                message = await pubsub.get_message(timeout=1.0)
-                if message and message.get("type") == "message":
-                    raw = message.get("data")
+                try:
+                    raw = await asyncio.wait_for(queue.get(), timeout=1.0)
+                except TimeoutError:
+                    raw = None
+
+                if raw is not None:
                     try:
-                        envelope = json.loads(raw) if isinstance(raw, str) else {}
+                        envelope = json.loads(raw)
                         evt_type = str(envelope.get("event_type", "tracking"))
                         evt_data = envelope.get("data", {})
                         evt_id = envelope.get("event_id")
@@ -126,11 +127,7 @@ async def track_order(
             pass
         finally:
             ACTIVE_TRACKING_CONNECTIONS.dec()
-            try:
-                await pubsub.unsubscribe(channel)
-                await pubsub.aclose()
-            except Exception:
-                pass
+            hub.unsubscribe(order_id, queue)
 
     return StreamingResponse(
         event_generator(),

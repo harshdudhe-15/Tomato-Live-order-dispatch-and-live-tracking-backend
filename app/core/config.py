@@ -53,6 +53,7 @@ class Settings(BaseSettings):
     jwt_algorithm: str = "HS256"
     jwt_access_token_expire_minutes: int = 1440
     tracking_token_expire_minutes: int = 120
+    auth_actor_cache_ttl_seconds: float = 5.0
 
     # Evaluation
     enable_eval_endpoints: bool = True

@@ -189,6 +189,11 @@ class Rider(Base):
         CheckConstraint("active_load >= 0", name="non_negative_active_load"),
         CheckConstraint("reserved_load >= 0", name="non_negative_reserved_load"),
         CheckConstraint("active_load + reserved_load <= capacity", name="load_within_capacity"),
+        Index(
+            "ix_riders_active_online",
+            "id",
+            postgresql_where=text("is_active IS TRUE AND is_online IS TRUE"),
+        ),
     )
 
 
@@ -296,6 +301,12 @@ class Order(Base):
         Index("ix_orders_restaurant_status", "restaurant_id", "status"),
         Index("ix_orders_rider_status", "rider_id", "status"),
         Index("ix_orders_status_ready_at", "status", "ready_at"),
+        Index(
+            "ix_orders_ready_unassigned_next_dispatch",
+            "next_dispatch_at",
+            "ready_at",
+            postgresql_where=text("status = 'READY' AND rider_id IS NULL"),
+        ),
         Index("ix_orders_batch_id", "batch_id"),
     )
 

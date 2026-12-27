@@ -5,7 +5,7 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from redis.asyncio import Redis
-from sqlalchemy import func, select
+from sqlalchemy import exists, func, select
 from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -21,6 +21,7 @@ from app.models import (
     OfferStatus,
     Order,
     OrderStatus,
+    OutboxEvent,
     Rider,
     RiderOffer,
 )
@@ -36,12 +37,14 @@ from app.services.surge_service import (
     dispatch_priority_score,
     effective_dispatch_radius_km,
     get_zone_surge_level,
+    get_zone_surge_map,
 )
 from app.services.tracking_service import (
     build_tracking_snapshot,
     publish_tracking_event,
     set_rider_active_order,
 )
+from app.utils.geo import zone_id_for_coords
 
 logger = get_logger(__name__)
 
@@ -66,10 +69,18 @@ async def dispatch_order(
     """
     settings = get_settings()
 
-    # Check order state quickly before querying Redis
+    # Check order state quickly using scalar projection before querying Redis
     order_peek = (
-        await session.execute(select(Order).where(Order.id == order_id))
-    ).scalar_one_or_none()
+        await session.execute(
+            select(
+                Order.status,
+                Order.rider_id,
+                Order.pickup_latitude,
+                Order.pickup_longitude,
+                Order.dispatch_cycle,
+            ).where(Order.id == order_id)
+        )
+    ).one_or_none()
     if order_peek is None:
         return {"dispatched": False, "reason": "order_not_found"}
     if order_peek.status != OrderStatus.READY.value:
@@ -77,7 +88,7 @@ async def dispatch_order(
     if order_peek.rider_id is not None:
         return {"dispatched": False, "reason": "already_assigned"}
 
-    # Surge-aware effective candidate search radius
+    # Surge-aware effective candidate search radius (5s cached map)
     surge_level = await get_zone_surge_level(
         session, redis, order_peek.pickup_latitude, order_peek.pickup_longitude
     )
@@ -104,25 +115,18 @@ async def dispatch_order(
     online_set = await filter_online_rider_ids(redis, [rid for rid, _ in candidates])
     online_candidates = [(rid, dist) for rid, dist in candidates if rid in online_set]
 
-    # Collect previously attempted riders for the current dispatch cycle
-    tried_rows = (
+    # Single query returning both tried riders in the current cycle and total attempt count
+    offer_rows = (
         await session.execute(
-            select(RiderOffer.rider_id).where(
+            select(RiderOffer.rider_id, RiderOffer.dispatch_cycle).where(
                 RiderOffer.order_id == order_id,
-                RiderOffer.dispatch_cycle == order_peek.dispatch_cycle,
             )
         )
-    ).scalars().all()
-    tried_in_cycle = {str(r) for r in tried_rows}
-
-    total_attempts = int(
-        (
-            await session.execute(
-                select(func.count(RiderOffer.id)).where(RiderOffer.order_id == order_id)
-            )
-        ).scalar_one()
-        or 0
-    )
+    ).all()
+    total_attempts = len(offer_rows)
+    tried_in_cycle = {
+        str(rid) for rid, cycle in offer_rows if cycle == order_peek.dispatch_cycle
+    }
 
     # Try eligible riders in ascending distance order.
     # For riders with existing active assignments and spare capacity, evaluate route batching.
@@ -856,10 +860,38 @@ async def handle_offline_riders(
 async def reconcile_waiting_ready_orders(
     session: AsyncSession,
     redis: Redis,
-    limit: int = 100,
+    limit: int = 25,
 ) -> list[str]:
-    """Find READY unassigned orders with no active PENDING offer and enqueue dispatch events."""
+    """Find READY unassigned orders with no active PENDING offer and enqueue dispatch events.
+
+    Uses a single NOT EXISTS query (eliminates N+1 offer checks), skips orders that
+    already have an unpublished ORDER_READY outbox event, applies queue backpressure
+    so reconciliation never amplifies a backlog into a duplicate storm, and fetches
+    the surge map once per batch.
+    """
+    settings = get_settings()
+    try:
+        backlog = int(await redis.llen("celery:dispatch"))
+        if backlog >= 50:
+            return []
+    except Exception:
+        pass
+
     now_db = await _db_now(session)
+    has_active_pending = exists(
+        select(1).where(
+            RiderOffer.order_id == Order.id,
+            RiderOffer.status == OfferStatus.PENDING.value,
+            RiderOffer.expires_at > now_db,
+        )
+    )
+    has_unpublished_outbox = exists(
+        select(1).where(
+            OutboxEvent.aggregate_id == Order.id,
+            OutboxEvent.event_type == "ORDER_READY",
+            OutboxEvent.published_at.is_(None),
+        )
+    )
     ready_orders = list(
         (
             await session.execute(
@@ -868,7 +900,10 @@ async def reconcile_waiting_ready_orders(
                     Order.status == OrderStatus.READY.value,
                     Order.rider_id.is_(None),
                     (Order.next_dispatch_at.is_(None) | (Order.next_dispatch_at <= now_db)),
+                    ~has_active_pending,
+                    ~has_unpublished_outbox,
                 )
+                .order_by(Order.next_dispatch_at.asc().nullsfirst(), Order.ready_at.asc())
                 .limit(limit)
             )
         )
@@ -878,26 +913,20 @@ async def reconcile_waiting_ready_orders(
     if not ready_orders:
         return []
 
+    surge_map = await get_zone_surge_map(session, redis)
+    grid = settings.surge_grid_degrees
+
     # Surge-aware + age-based anti-starvation priority ordering
     prioritized: list[tuple[float, Order]] = []
     for order in ready_orders:
-        has_pending = (
-            await session.execute(
-                select(RiderOffer.id).where(
-                    RiderOffer.order_id == order.id,
-                    RiderOffer.status == OfferStatus.PENDING.value,
-                    RiderOffer.expires_at > now_db,
-                )
-            )
-        ).scalar_one_or_none()
-        if has_pending is not None:
-            continue
-        surge = await get_zone_surge_level(session, redis, order.pickup_latitude, order.pickup_longitude)
+        zid = zone_id_for_coords(order.pickup_latitude, order.pickup_longitude, grid)
+        surge = surge_map.get(zid, "NORMAL")
         score = dispatch_priority_score(order.ready_at, surge, now=now_db)
         prioritized.append((score, order))
 
     prioritized.sort(key=lambda pair: -pair[0])
     enqueued: list[str] = []
+    next_retry_at = now_db + timedelta(seconds=max(settings.dispatch_retry_seconds, 15))
     for _, order in prioritized:
         await enqueue_outbox_event(
             session,
@@ -905,7 +934,7 @@ async def reconcile_waiting_ready_orders(
             aggregate_id=order.id,
             payload={"order_id": str(order.id), "reason": "reconcile"},
         )
-        order.next_dispatch_at = now_db + timedelta(seconds=get_settings().dispatch_retry_seconds)
+        order.next_dispatch_at = next_retry_at
         enqueued.append(str(order.id))
     if enqueued:
         await session.commit()
@@ -913,13 +942,54 @@ async def reconcile_waiting_ready_orders(
 
 
 async def reconcile_rider_capacity_counters(session: AsyncSession) -> int:
-    """Repair rider active_load / reserved_load counters against authoritative DB rows."""
-    riders = list((await session.execute(select(Rider).order_by(Rider.id.asc()))).scalars().all())
+    """Repair rider active_load / reserved_load counters against authoritative DB rows.
+
+    Uses 3 bulk queries to detect mismatches instead of 4 round trips per rider;
+    only acquires row locks on riders whose counters actually diverge.
+    """
+    active_counts = dict(
+        (
+            await session.execute(
+                select(Assignment.rider_id, func.count(Assignment.id))
+                .where(Assignment.status == AssignmentStatus.ACTIVE.value)
+                .group_by(Assignment.rider_id)
+            )
+        ).all()
+    )
+    reserved_counts = dict(
+        (
+            await session.execute(
+                select(RiderOffer.rider_id, func.count(RiderOffer.id))
+                .where(RiderOffer.status == OfferStatus.PENDING.value)
+                .group_by(RiderOffer.rider_id)
+            )
+        ).all()
+    )
+    rider_rows = (
+        await session.execute(
+            select(Rider.id, Rider.active_load, Rider.reserved_load, Rider.capacity).order_by(Rider.id.asc())
+        )
+    ).all()
+
+    mismatched_ids = [
+        rid
+        for rid, active_load, reserved_load, _ in rider_rows
+        if active_load != int(active_counts.get(rid, 0))
+        or reserved_load != int(reserved_counts.get(rid, 0))
+    ]
+    if not mismatched_ids:
+        return 0
+
     repaired = 0
-    for rider in riders:
+    for rider_id in mismatched_ids:
         r_locked = (
-            await session.execute(select(Rider).where(Rider.id == rider.id).with_for_update())
-        ).scalar_one()
+            await session.execute(
+                select(Rider).where(Rider.id == rider_id).with_for_update().execution_options(populate_existing=True)
+            )
+        ).scalar_one_or_none()
+        if r_locked is None:
+            await session.rollback()
+            continue
         true_active = int(
             (
                 await session.execute(

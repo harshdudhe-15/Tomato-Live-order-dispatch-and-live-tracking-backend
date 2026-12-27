@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import uuid
+from datetime import timedelta
 from decimal import Decimal
 from typing import Any
 
@@ -302,6 +303,8 @@ async def transition_order_status(
     elif target_status == OrderStatus.READY.value:
         order.ready_at = func.now()
         order.dispatch_wait_reason = "QUEUED_FOR_DISPATCH"
+        # Give immediate outbox->Celery dispatch a grace window before reconciliation retries
+        order.next_dispatch_at = func.now() + timedelta(seconds=15)
         # Async dispatch strictly via transactional outbox!
         await enqueue_outbox_event(
             session,

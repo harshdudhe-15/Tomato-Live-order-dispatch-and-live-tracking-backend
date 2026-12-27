@@ -70,21 +70,47 @@ Pre-configured in `render.yaml`:
 - **Spin-down / cold start**: Free web services sleep after **15 minutes without inbound HTTP traffic**. While asleep, Celery Beat and the outbox relay are paused. On the next incoming request, Render boots the container (~30–60s) and `scripts/recover_on_startup.py` immediately expires overdue offers, repairs drifted capacity counters, rebuilds `rider:active_orders:*`, and re-queues waiting `READY` orders.
 - **Database expiry**: Free Render PostgreSQL expires after **30 days** (re-create or upgrade before expiration if long-term storage is needed).
 - **Non-durable Key Value**: Free Key Value (~25 MB RAM, 50 max connections) has **no persistence across restarts**. PostgreSQL remains the durable source of truth; riders simply re-register online on their next 5s GPS ping, and SSE clients reconnect with a fresh snapshot.
-- **SSE connection limit**: Each live SSE subscriber holds 1 Redis Pub/Sub connection. Keep concurrent SSE tests reasonable under the 50-connection free Key Value ceiling.
+- **SSE connection scaling**: All live SSE subscribers share **1** Redis `PSUBSCRIBE` socket via `TrackingHub` (`app/services/tracking_service.py`) with bounded per-client queues (`maxsize=32`), keeping Redis usage well under the 50-connection free Key Value ceiling.
 - **Compute limit (0.1 CPU / 512 MB RAM)**: Latency spikes and slower burst throughput are expected under heavy concurrent load (e.g., 100 riders + 300 orders/120s). See actual measured benchmarks below.
 
-## Measured Local Benchmark Results (Render Free-Tier Mirror)
+## Performance Optimizations Implemented
 
-Tested against `Dockerfile.render` with `tr-redis` capped at `--maxmemory 25mb --maxmemory-policy noeviction --maxclients 50` and `tr-api` capped at `--memory=512m --memory-swap=512m`:
+- **Persistent Worker Runtime (`app/db/worker_runtime.py`)**: Replaces per-task `NullPool` engine creation + `asyncio.run()` loop teardown with thread-local, fork-safe pooled `AsyncEngine` (`pool_size=2, max_overflow=2`) and pooled Redis (`max_connections=2`).
+- **Single-Connection SSE Fan-Out (`TrackingHub` in `app/services/tracking_service.py`)**: Multiplexes all concurrent SSE streams over **1** Redis `PSUBSCRIBE` socket instead of `N` dedicated pubsub sockets (eliminating Redis `maxclients=50` exhaustion under load).
+- **Reconciliation Queue-Storm Elimination (`app/services/dispatch_service.py`, `app/services/order_service.py`)**: Adds a 15s initial `next_dispatch_at` grace window on `READY`, excludes orders with unpublished `ORDER_READY` outbox events via `NOT EXISTS`, adds `LLEN celery:dispatch >= 50` backpressure, and replaces N+1 offer/surge queries with single bulk queries.
+- **Surge Caching & Scalar Projections (`app/services/surge_service.py`)**: 5s TTL in-process + Redis cache (`cache:surge_zones`) and scalar column projections.
+- **Auth Query Consolidation & TTL Cache (`app/api/dependencies.py`)**: Merges 2 sequential SELECTs into 1 `LEFT JOIN` plus a bounded 5s in-process TTL cache (`AUTH_ACTOR_CACHE_TTL_SECONDS=5.0`, `0` disables).
+- **Single-RTT Location Ingestion (`app/services/location_service.py`)**: Folds `SMEMBERS rider:active_orders:{rid}` into `INGEST_LOCATION_LUA` so idle rider GPS pings execute **1 Redis RTT and 0 PostgreSQL queries**.
+- **Batched Outbox Publishing (`app/services/outbox_service.py`, `app/workers/outbox_tasks.py`)**: Single bulk `UPDATE ... WHERE id IN (...)` per batch with adaptive polling (`0.25s` burst → `1.0s` base → `1.5s` idle).
+- **Partial Database Indexes (`migrations/versions/0002_perf_indexes.py`)**: Adds `ix_orders_ready_unassigned_next_dispatch` and `ix_riders_active_online`.
+- **Bulk Capacity Reconciliation (`app/services/dispatch_service.py`)**: Replaces 4 queries/rider with 3 grouped queries to detect drift; only locks mismatched riders.
+- **AI Client Reuse (`app/ai/agent.py`)**: Caches `genai.Client` per API key to reuse HTTPS/TLS connections while preserving `gemini-3.5-flash-lite` + `google-genai==1.75.0`.
 
-| Check | Limits | Measured Result |
-|---|---|---|
-| Single-process bootstrap + Alembic + startup recovery | `512 MB / 0.1 CPU` | ~40s pre-launch (cut from ~90s), `200 OK` on `/health/ready` |
-| Idle settled stack (API + Outbox + Celery/Beat solo) | `512 MB / 0.1 CPU` | **`278.6 MiB / 512 MiB`**, Redis **`8/50` conns**, **`1013 KiB / 25 MiB`** |
-| 20-step end-to-end smoke test | `512 MB / 0.1 CPU` | **20/20 PASSED** (`38s`) |
-| 100-rider / 300-order burst | `512 MB / 0.1 CPU` | **Bottlenecked by CPU** (`10.36%` pegged = 100% of `0.1 CPU`): `POST /api/eval/actors` exceeded 20s timeout |
-| 100-rider / 300-order / 120s + 45s drain (+10 SSE, race/replay/forgery) | `512 MB / 1.0 CPU` | **300/300 created, paid, accepted, READY**; **0 double assignments**, **0 double pending offers**, **0 capacity violations** (DB-verified); 15/15 duplicate order replays OK, 15/15 duplicate webhook replays OK, 12/12 forged webhooks rejected, 50 SSE events; peak RAM **`314.9 MiB / 512 MiB`**, peak Redis **`31/50` conns / `4.27 MiB / 25 MiB`**. Only **29/300 delivered** within 165s due to single-threaded `--pool=solo` + per-task `NullPool` overhead (`dispatch p50: 28.3s, p95: 194.7s`). |
+## Measured Local Before-vs-After Benchmark Results (Render Free-Tier Mirror)
+
+Tested against `Dockerfile.render` with Redis capped at `--maxmemory 25mb --maxmemory-policy noeviction --maxclients 50` and API container capped at `--memory=512m` (`100 riders / 300 orders / 120s`, `+45s` drain, `10` SSE subscribers):
+
+| Metric (`512 MB / 1.0 CPU`) | Baseline (`NullPool` + per-SSE socket) | Optimized (`solo=1` + `TrackingHub` + queue fix) | Change |
+|---|---:|---:|---:|
+| Orders Created / Paid / Accepted / Ready | `300 / 300 / 300 / 300` | `300 / 300 / 300 / 300` | `100%` |
+| Orders Assigned | `~28` | **`193`** | **~6.9×** |
+| Orders Delivered | **`28`** | **`175`** | **6.25×** |
+| Unexpected HTTP Errors (`503` / `502` / `5xx` / timeouts) | `1` (`503`) | **`0` (`0 / 0 / 0 / 0`)** | **-100%** |
+| Double Assignments / Double Pending / Capacity Violations | `0 / 0 / 0` | **`0 / 0 / 0`** | **Perfect** |
+| Avg Dispatch Latency (`READY → accepted`) | `87.9 s` | **`48.89 s`** | **1.80× faster** |
+| P95 Dispatch Latency (`READY → accepted`) | `194.7 s` | **`110.63 s`** | **1.76× faster** |
+| Server-Side `READY → first offer` (DB clock) | — (`86.11 s` pre-fix) | **`29.69 s` avg / `23.20 s` p50** (`266/300` offered) | **2.9× faster** |
+| Outbox `ORDER_READY` Publish Delay | `1.19 s` avg | **`0.774 s` avg / `1.586 s` p95** | **1.54× faster** |
+| Duplicate `ORDER_READY` Outbox Events | `1,823` (queue storm) | **`379`** (for 300 orders + 72 expired redispatches) | **-79.2%** |
+| Avg API Latency | `8,392 ms` | **`6,917 ms`** (under 6.25× more assign/pickup/deliver calls) | **-17.6%** |
+| Peak Container RAM | `314.9 MiB / 512 MiB` | **`301.0 MiB / 512 MiB`** | **-13.9 MiB** |
+| Peak Redis Connections | `31 / 50` | **`27 / 50`** (only **1** socket for all SSE!) | **-4 conns** |
+| Peak Redis Memory | `4.27 MiB / 25 MiB` | **`2.75 MiB / 25 MiB`** | **-35.6%** |
+
+> **Why `--pool=solo` over `--pool=threads`?** Benchmarking `CELERY_POOL=threads --concurrency=2` on Celery 5.5 + Redis stalled worker throughput (~23 offers in 165s) and hit Redis `maxclients=50` alongside per-client pubsub. Switching back to `--pool=solo --concurrency=1` executed `dispatch_order_task` in **`16–20 ms`** each (`60+ tasks/sec` uncontested) and cut memory/connection usage.
+
+> **Strict local `0.1 CPU` cold-boot note**: Under hard local Linux CFS throttling (`--cpus=0.1`, no startup burst), booting 3 Python processes concurrently remained in import/startup past 3.5 minutes (`177.6 MiB` RSS). Redis-loss restart recovery (`FLUSHALL` + container recreate) verified **0** double assignments, **0** double pending offers, **0** capacity violations, and **300/300** orders offered.
 
 ### Honest Assessment
-- **Memory (`512 MB RAM`) & Redis (`25 MB / 50 conn`)**: **Sufficient** with comfortable headroom under 100 riders + 300 orders.
-- **CPU (`0.1 CPU`) & `--pool=solo`**: **Not sufficient for the full 100-rider / 300-order / 120s burst** without high latencies; suitable for smoke testing, demo walkthroughs, and modest evaluation rates. For sustained high-concurrency bursts, upgrade CPU (e.g., paid Starter/Standard instance + higher Celery concurrency) when budget permits.
+- **Memory (`512 MB RAM`) & Redis (`25 MB / 50 conn`)**: **Sufficient** with comfortable headroom under 100 riders + 300 orders thanks to `TrackingHub`, `worker_runtime`, and `REDIS_MAX_CONNECTIONS=16`.
+- **CPU (`0.1 CPU`)**: **Not sufficient for the full 100-rider / 300-order / 120s burst** without elevated latency; suitable for smoke testing, demo walkthroughs, and small-to-medium evaluation rates. Upgrading CPU when budget permits removes the remaining single-core saturation bottleneck.

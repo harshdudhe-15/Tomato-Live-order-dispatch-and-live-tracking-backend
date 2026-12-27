@@ -51,10 +51,12 @@ services:
         value: "60"
       - key: CELERY_BROKER_POOL_LIMIT
         value: "2"
+      - key: CELERY_POOL
+        value: "solo"
       - key: CELERY_CONCURRENCY
         value: "1"
 
-      # Tuned connection pools (SSE no longer holds DB connections!)
+      # Tuned connection pools (leaves generous Redis headroom for SSE Pub/Sub within 50-client free limit)
       - key: DB_POOL_SIZE
         value: "8"
       - key: DB_MAX_OVERFLOW
@@ -62,7 +64,7 @@ services:
       - key: DB_POOL_TIMEOUT_SECONDS
         value: "15"
       - key: REDIS_MAX_CONNECTIONS
-        value: "20"
+        value: "16"
       - key: SSE_STREAM_MAX_LEN
         value: "50"
       - key: SSE_HEARTBEAT_SECONDS
@@ -94,11 +96,11 @@ services:
       - key: OUTBOX_POLL_INTERVAL_SECONDS
         value: "1.0"
       - key: OFFER_EXPIRY_SWEEP_INTERVAL_SECONDS
-        value: "3"
-      - key: DISPATCH_RECONCILE_INTERVAL_SECONDS
         value: "5"
-      - key: OFFLINE_SWEEP_INTERVAL_SECONDS
+      - key: DISPATCH_RECONCILE_INTERVAL_SECONDS
         value: "10"
+      - key: OFFLINE_SWEEP_INTERVAL_SECONDS
+        value: "15"
 
       # Bonus features
       - key: ENABLE_BATCHING

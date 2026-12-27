@@ -51,17 +51,31 @@ class SimMetrics:
     double_assignment_violations: int = 0
     capacity_violations: int = 0
     unexpected_http_errors: int = 0
+    http_502_count: int = 0
+    http_5xx_count: int = 0
+    http_429_count: int = 0
+    timeout_count: int = 0
     duplicate_order_replays_ok: int = 0
     duplicate_webhook_replays_ok: int = 0
     forged_webhooks_rejected: int = 0
     sse_events_received: int = 0
     dispatch_latencies_s: list[float] = field(default_factory=list)
+    dispatch_ready_to_offer_s: list[float] = field(default_factory=list)
+    dispatch_offer_to_accept_s: list[float] = field(default_factory=list)
     api_latencies_ms: list[float] = field(default_factory=list)
     location_latencies_ms: list[float] = field(default_factory=list)
     errors_sample: list[str] = field(default_factory=list)
 
-    def record_error(self, msg: str) -> None:
+    def record_error(self, msg: str, status_code: int | None = None, is_timeout: bool = False) -> None:
         self.unexpected_http_errors += 1
+        if status_code == 502:
+            self.http_502_count += 1
+        if status_code is not None and 500 <= status_code < 600:
+            self.http_5xx_count += 1
+        if status_code == 429:
+            self.http_429_count += 1
+        if is_timeout:
+            self.timeout_count += 1
         if len(self.errors_sample) < 20:
             self.errors_sample.append(msg)
 
@@ -81,6 +95,10 @@ class SimMetrics:
             "double_assignment_violations": self.double_assignment_violations,
             "capacity_violations": self.capacity_violations,
             "unexpected_http_errors": self.unexpected_http_errors,
+            "http_502_count": self.http_502_count,
+            "http_5xx_count": self.http_5xx_count,
+            "http_429_count": self.http_429_count,
+            "timeout_count": self.timeout_count,
             "duplicate_order_replays_ok": self.duplicate_order_replays_ok,
             "duplicate_webhook_replays_ok": self.duplicate_webhook_replays_ok,
             "forged_webhooks_rejected": self.forged_webhooks_rejected,
@@ -90,6 +108,18 @@ class SimMetrics:
                 "p50": percentile(self.dispatch_latencies_s, 50),
                 "p95": percentile(self.dispatch_latencies_s, 95),
                 "p99": percentile(self.dispatch_latencies_s, 99),
+            },
+            "dispatch_ready_to_offer_s": {
+                "avg": round(statistics.mean(self.dispatch_ready_to_offer_s), 4) if self.dispatch_ready_to_offer_s else None,
+                "p50": percentile(self.dispatch_ready_to_offer_s, 50),
+                "p95": percentile(self.dispatch_ready_to_offer_s, 95),
+                "p99": percentile(self.dispatch_ready_to_offer_s, 99),
+            },
+            "dispatch_offer_to_accept_s": {
+                "avg": round(statistics.mean(self.dispatch_offer_to_accept_s), 4) if self.dispatch_offer_to_accept_s else None,
+                "p50": percentile(self.dispatch_offer_to_accept_s, 50),
+                "p95": percentile(self.dispatch_offer_to_accept_s, 95),
+                "p99": percentile(self.dispatch_offer_to_accept_s, 99),
             },
             "api_latency_ms": {
                 "avg": round(statistics.mean(self.api_latencies_ms), 2) if self.api_latencies_ms else None,
@@ -113,6 +143,7 @@ async def run_simulation(args: argparse.Namespace) -> dict[str, Any]:
     near_lat, near_lng = 19.9975, 73.7898
 
     order_ready_ts: dict[str, float] = {}
+    order_offer_seen_ts: dict[str, float] = {}
     order_assigned_rider: dict[str, str] = {}
     rider_active_count: dict[str, int] = {}
     rider_positions: dict[str, tuple[float, float]] = {}
@@ -195,14 +226,21 @@ async def run_simulation(args: argparse.Namespace) -> dict[str, Any]:
                     )
                     metrics.location_latencies_ms.append((time.perf_counter() - t0) * 1000.0)
                     if loc_resp.status_code != 200:
-                        metrics.record_error(f"location {loc_resp.status_code}: {loc_resp.text[:120]}")
+                        metrics.record_error(
+                            f"location {loc_resp.status_code}: {loc_resp.text[:120]}",
+                            status_code=loc_resp.status_code,
+                        )
                 except Exception as exc:
-                    metrics.record_error(f"location exc: {exc}")
+                    metrics.record_error(
+                        f"location exc: {type(exc).__name__}",
+                        is_timeout=isinstance(exc, httpx.TimeoutException),
+                    )
 
                 # Poll offers
                 try:
                     offers_resp = await client.get(f"/api/riders/{rid}/offers", headers=headers)
                     if offers_resp.status_code == 200:
+                        offer_seen_ts = time.time()
                         offers = offers_resp.json().get("offers", [])
                         for off in offers:
                             if ignore_some:
@@ -210,6 +248,10 @@ async def run_simulation(args: argparse.Namespace) -> dict[str, Any]:
                                 continue
                             oid = off["order_id"]
                             offer_id = off["offer_id"]
+                            if oid not in order_offer_seen_ts and oid in order_ready_ts:
+                                order_offer_seen_ts[oid] = offer_seen_ts
+                                metrics.dispatch_ready_to_offer_s.append(max(0.0, offer_seen_ts - order_ready_ts[oid]))
+                            t_accept_start = time.time()
                             # Simultaneous acceptance race test if requested
                             if args.race_accept:
                                 tasks = [
@@ -222,6 +264,7 @@ async def run_simulation(args: argparse.Namespace) -> dict[str, Any]:
                                 acc = await client.post(f"/api/riders/{rid}/offers/{offer_id}/accept", headers=headers)
 
                             if acc.status_code == 200:
+                                accepted_ts = time.time()
                                 body = acc.json()
                                 async with lock:
                                     if oid in order_assigned_rider and order_assigned_rider[oid] != rid:
@@ -229,14 +272,28 @@ async def run_simulation(args: argparse.Namespace) -> dict[str, Any]:
                                     order_assigned_rider[oid] = rid
                                     if body.get("active_load", 0) > cap or (body.get("active_load", 0) + body.get("reserved_load", 0)) > cap:
                                         metrics.capacity_violations += 1
+                                    metrics.dispatch_offer_to_accept_s.append(max(0.0, accepted_ts - t_accept_start))
                                     if oid in order_ready_ts:
-                                        metrics.dispatch_latencies_s.append(time.time() - order_ready_ts.pop(oid))
+                                        metrics.dispatch_latencies_s.append(max(0.0, accepted_ts - order_ready_ts.pop(oid)))
                                     metrics.orders_assigned += 1
                                 assigned_orders.append(oid)
                             elif acc.status_code == 409:
                                 metrics.expired_offers_observed += 1
+                            else:
+                                metrics.record_error(
+                                    f"accept_offer {acc.status_code}: {acc.text[:120]}",
+                                    status_code=acc.status_code,
+                                )
+                    elif offers_resp.status_code != 200:
+                        metrics.record_error(
+                            f"offers {offers_resp.status_code}: {offers_resp.text[:120]}",
+                            status_code=offers_resp.status_code,
+                        )
                 except Exception as exc:
-                    metrics.record_error(f"offer loop exc: {exc}")
+                    metrics.record_error(
+                        f"offer loop exc: {type(exc).__name__}",
+                        is_timeout=isinstance(exc, httpx.TimeoutException),
+                    )
 
                 # Progress assigned orders -> PICKED_UP -> DELIVERED
                 for oid in list(assigned_orders):
@@ -302,10 +359,16 @@ async def run_simulation(args: argparse.Namespace) -> dict[str, Any]:
                 r = await client.post("/api/orders", json=payload, headers=c_headers)
                 metrics.api_latencies_ms.append((time.perf_counter() - t0) * 1000.0)
             except Exception as exc:
-                metrics.record_error(f"create order exc: {type(exc).__name__}")
+                metrics.record_error(
+                    f"create order exc: {type(exc).__name__}",
+                    is_timeout=isinstance(exc, httpx.TimeoutException),
+                )
                 return
             if r.status_code not in (200, 201):
-                metrics.record_error(f"create order {r.status_code}: {r.text[:120]}")
+                metrics.record_error(
+                    f"create order {r.status_code}: {r.text[:120]}",
+                    status_code=r.status_code,
+                )
                 return
             order = r.json()
             oid = order["id"]
@@ -330,7 +393,10 @@ async def run_simulation(args: argparse.Namespace) -> dict[str, Any]:
                 if pay.status_code == 200:
                     metrics.orders_paid += 1
                 else:
-                    metrics.record_error(f"payment {pay.status_code}: {pay.text[:120]}")
+                    metrics.record_error(
+                        f"payment {pay.status_code}: {pay.text[:120]}",
+                        status_code=pay.status_code,
+                    )
                     return
 
                 if args.duplicate_webhooks and i % 20 == 0:
@@ -352,7 +418,10 @@ async def run_simulation(args: argparse.Namespace) -> dict[str, Any]:
                 if acc.status_code == 200:
                     metrics.orders_accepted += 1
                 else:
-                    metrics.record_error(f"accept {acc.status_code}: {acc.text[:120]}")
+                    metrics.record_error(
+                        f"accept {acc.status_code}: {acc.text[:120]}",
+                        status_code=acc.status_code,
+                    )
                     return
 
                 ready = await client.post(f"/api/orders/{oid}/status", json={"status": "READY"}, headers=r_headers)
@@ -360,10 +429,16 @@ async def run_simulation(args: argparse.Namespace) -> dict[str, Any]:
                     metrics.orders_ready += 1
                     order_ready_ts[oid] = time.time()
                 else:
-                    metrics.record_error(f"ready {ready.status_code}: {ready.text[:120]}")
+                    metrics.record_error(
+                        f"ready {ready.status_code}: {ready.text[:120]}",
+                        status_code=ready.status_code,
+                    )
                     return
             except Exception as exc:
-                metrics.record_error(f"order lifecycle exc: {type(exc).__name__}")
+                metrics.record_error(
+                    f"order lifecycle exc: {type(exc).__name__}",
+                    is_timeout=isinstance(exc, httpx.TimeoutException),
+                )
                 return
 
             # Sample SSE tracking subscriptions
