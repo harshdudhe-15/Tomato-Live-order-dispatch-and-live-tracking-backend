@@ -101,19 +101,56 @@ async def _gather_grounding_facts(ctx: SupportToolContext) -> dict[str, Any]:
     }
 
 
+def _classify_gemini_error(exc: Exception) -> str:
+    """Map provider exceptions to safe diagnostic categories without leaking secrets."""
+    msg = str(exc)
+    upper = msg.upper()
+    code = getattr(exc, "code", None)
+    if code == 404 or "404" in upper or "NOT_FOUND" in upper:
+        return "invalid_or_deprecated_model"
+    if code in (401, 403) or "API_KEY_INVALID" in upper or "UNAUTHENTICATED" in upper or "PERMISSION_DENIED" in upper:
+        return "provider_auth_error"
+    if code == 429 or "429" in upper or "RESOURCE_EXHAUSTED" in upper or "QUOTA" in upper:
+        return "rate_limit_or_quota_exceeded"
+    if code == 400 or "INVALID_ARGUMENT" in upper:
+        return "tool_schema_or_invalid_argument"
+    if code in (500, 502, 503, 504) or "UNAVAILABLE" in upper or "INTERNAL" in upper:
+        return "provider_unavailable"
+    return f"provider_error:{type(exc).__name__}"
+
+
 async def _run_gemini_tool_calling(
     ctx: SupportToolContext,
     question: str,
-) -> str | None:
-    """Invoke Gemini via google-genai SDK with native function calling."""
+) -> tuple[str | None, str | None]:
+    """Invoke Gemini via google-genai SDK with native function calling.
+
+    Returns (answer_text, failure_reason_or_none).
+    """
     settings = get_settings()
-    if not settings.gemini_api_key:
-        return None
+    api_key = (settings.gemini_api_key or "").strip().strip('"').strip("'")
+    if not api_key:
+        return None, "missing_api_key"
+
+    model_name = (settings.gemini_model or "").strip()
+    if not model_name:
+        return None, "missing_model"
 
     from google import genai
     from google.genai import types
 
-    client = genai.Client(api_key=settings.gemini_api_key)
+    logger.info(
+        "Initializing Gemini support request",
+        extra={
+            "event_type": "ai_provider_init",
+            "order_id": ctx.allowed_order_id,
+            "model": model_name,
+            "provider": settings.ai_provider,
+            "key_configured": True,
+        },
+    )
+
+    client = genai.Client(api_key=api_key)
     tool = types.Tool(
         function_declarations=[
             types.FunctionDeclaration(
@@ -144,16 +181,20 @@ async def _run_gemini_tool_calling(
         )
     ]
 
-    for _ in range(settings.ai_max_tool_calls):
+    for turn in range(settings.ai_max_tool_calls):
         response = await asyncio.to_thread(
             client.models.generate_content,
-            model=settings.gemini_model,
+            model=model_name,
             contents=contents,
             config=config,
         )
         candidate = response.candidates[0] if response.candidates else None
         if candidate is None or candidate.content is None:
-            return None
+            logger.warning(
+                "Gemini returned empty candidate response",
+                extra={"event_type": "ai_empty_response", "order_id": ctx.allowed_order_id, "model": model_name, "turn": turn},
+            )
+            return None, "empty_response"
 
         function_calls = []
         for part in candidate.content.parts or []:
@@ -163,9 +204,25 @@ async def _run_gemini_tool_calling(
         if not function_calls:
             # Ensure model actually invoked tools before trusting factual text.
             if ctx.tool_call_count == 0:
-                return None
+                logger.warning(
+                    "Gemini returned text without invoking required tools",
+                    extra={"event_type": "ai_no_tool_calls", "order_id": ctx.allowed_order_id, "model": model_name},
+                )
+                return None, "no_tool_calls_executed"
             text_out = (response.text or "").strip()
-            return text_out or None
+            if not text_out:
+                return None, "empty_final_text"
+            logger.info(
+                "Gemini tool-calling response succeeded",
+                extra={
+                    "event_type": "ai_provider_success",
+                    "order_id": ctx.allowed_order_id,
+                    "model": model_name,
+                    "tool_calls": ctx.tool_call_count,
+                    "sources": ctx.sources_used,
+                },
+            )
+            return text_out, None
 
         contents.append(candidate.content)
         tool_response_parts = []
@@ -174,16 +231,32 @@ async def _run_gemini_tool_calling(
             fn_args = dict(fc.args or {})
             try:
                 result = await ctx.execute(fn_name, fn_args)
+                tool_status = "ok"
             except AuthorizationError:
                 result = {"error": "Access denied: only the authorized order may be queried."}
+                tool_status = "forbidden"
             except Exception as exc:
                 result = {"error": f"Tool execution failed: {type(exc).__name__}"}
+                tool_status = f"error:{type(exc).__name__}"
+            logger.info(
+                "Executed AI support tool",
+                extra={
+                    "event_type": "ai_tool_call",
+                    "order_id": ctx.allowed_order_id,
+                    "tool_name": fn_name,
+                    "tool_status": tool_status,
+                },
+            )
             tool_response_parts.append(
                 types.Part.from_function_response(name=fn_name, response={"result": result})
             )
         contents.append(types.Content(role="user", parts=tool_response_parts))
 
-    return None
+    logger.warning(
+        "Gemini exceeded max tool call turns",
+        extra={"event_type": "ai_max_turns", "order_id": ctx.allowed_order_id, "model": model_name},
+    )
+    return None, "max_tool_calls_exceeded"
 
 
 async def answer_support_question(
@@ -207,25 +280,60 @@ async def answer_support_question(
 
     llm_answer: str | None = None
     response_mode = "deterministic_fallback"
+    fallback_reason: str | None = None
+    api_key_present = bool((settings.gemini_api_key or "").strip().strip('"').strip("'"))
 
-    if settings.ai_provider.lower() == "gemini" and settings.gemini_api_key:
+    if settings.ai_provider.lower() != "gemini":
+        fallback_reason = "provider_not_gemini"
+    elif not api_key_present:
+        fallback_reason = "missing_api_key"
+    else:
         try:
-            llm_answer = await asyncio.wait_for(
+            call_result = await asyncio.wait_for(
                 _run_gemini_tool_calling(ctx, question),
                 timeout=settings.ai_timeout_seconds,
             )
+            # Support both (text, reason) return and legacy str|None mocks in tests
+            if isinstance(call_result, tuple):
+                llm_answer, fallback_reason = call_result
+            else:
+                llm_answer = call_result
+                fallback_reason = None if llm_answer else "empty_response"
             if llm_answer:
                 response_mode = "llm_tool_calling"
         except TimeoutError:
+            fallback_reason = "provider_timeout"
             logger.warning(
                 "Gemini support request timed out; using deterministic fallback",
-                extra={"order_id": str(order.id)},
+                extra={
+                    "event_type": "ai_fallback_activated",
+                    "order_id": str(order.id),
+                    "model": settings.gemini_model,
+                    "fallback_reason": fallback_reason,
+                },
             )
         except Exception as exc:
+            fallback_reason = _classify_gemini_error(exc)
             logger.warning(
                 "Gemini support request failed; using deterministic fallback",
-                extra={"order_id": str(order.id), "error": type(exc).__name__},
+                extra={
+                    "event_type": "ai_fallback_activated",
+                    "order_id": str(order.id),
+                    "model": settings.gemini_model,
+                    "fallback_reason": fallback_reason,
+                },
             )
+
+    if response_mode == "deterministic_fallback" and fallback_reason:
+        logger.info(
+            "AI support served via deterministic fallback",
+            extra={
+                "event_type": "ai_fallback_served",
+                "order_id": str(order.id),
+                "model": settings.gemini_model,
+                "fallback_reason": fallback_reason,
+            },
+        )
 
     # Always fetch authoritative facts to populate and validate structured response fields.
     facts = await _gather_grounding_facts(ctx)
@@ -250,6 +358,15 @@ async def answer_support_question(
     if response_mode == "llm_tool_calling":
         lower_ans = answer.lower()
         if details["status"] != "DELIVERED" and "has been delivered" in lower_ans:
+            logger.warning(
+                "Gemini response contradicted authoritative order status; falling back",
+                extra={
+                    "event_type": "ai_fallback_activated",
+                    "order_id": str(order.id),
+                    "model": settings.gemini_model,
+                    "fallback_reason": "grounding_validation_failed",
+                },
+            )
             answer = build_deterministic_answer(
                 status=details["status"],
                 payment_status=details["payment_status"],

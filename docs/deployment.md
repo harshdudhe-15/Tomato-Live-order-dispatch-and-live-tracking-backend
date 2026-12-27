@@ -23,7 +23,7 @@ ENABLE_EVAL_ENDPOINTS=true
 PAYMENT_WEBHOOK_SECRET=whsec_aiopen_r2_test
 AI_PROVIDER=gemini
 GEMINI_API_KEY=<your-gemini-api-key>
-GEMINI_MODEL=gemini-2.5-flash
+GEMINI_MODEL=gemini-3.5-flash-lite
 ```
 
 > **Security Warning**: `ENABLE_EVAL_ENDPOINTS=true` and the test webhook secret `whsec_aiopen_r2_test` are required **only** for the assessment evaluation deployment. Set `ENABLE_EVAL_ENDPOINTS=false` and rotate `PAYMENT_WEBHOOK_SECRET` before any real production traffic.

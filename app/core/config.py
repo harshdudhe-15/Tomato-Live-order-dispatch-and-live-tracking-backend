@@ -113,8 +113,8 @@ class Settings(BaseSettings):
     # AI Support (M7)
     ai_provider: str = "gemini"
     gemini_api_key: str = ""
-    gemini_model: str = "gemini-2.5-flash"
-    ai_timeout_seconds: float = 10.0
+    gemini_model: str = "gemini-3.5-flash-lite"
+    ai_timeout_seconds: float = 15.0
     ai_max_tool_calls: int = 6
 
     # ETA

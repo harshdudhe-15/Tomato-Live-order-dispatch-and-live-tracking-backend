@@ -63,6 +63,7 @@ Pre-configured in `render.yaml`:
 - `OFFER_TTL_SECONDS=30`
 - `RIDER_OFFLINE_SECONDS=60`
 - `JWT_SECRET` — auto-generated (`generateValue: true`)
+- `GEMINI_MODEL=gemini-3.5-flash-lite` (verified live with native function calling; `gemini-2.5-flash` is deprecated for new users)
 
 ## Free-Tier Limitations (Honest Notes)
 
