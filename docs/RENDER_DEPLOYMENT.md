@@ -111,6 +111,14 @@ Tested against `Dockerfile.render` with Redis capped at `--maxmemory 25mb --maxm
 
 > **Strict local `0.1 CPU` cold-boot note**: Under hard local Linux CFS throttling (`--cpus=0.1`, no startup burst), booting 3 Python processes concurrently remained in import/startup past 3.5 minutes (`177.6 MiB` RSS). Redis-loss restart recovery (`FLUSHALL` + container recreate) verified **0** double assignments, **0** double pending offers, **0** capacity violations, and **300/300** orders offered.
 
+### Live Render Verification Results (Post-Optimization `f476b15`)
+
+- **GitHub Actions CI**: `success` (`run 52131442488`).
+- **Gemini AI Live Check (`gemini-3.5-flash-lite`, `google-genai==1.75.0`)**: **`5/5` (`100%`) `llm_tool_calling`** (up from `4/5` before `genai.Client` caching), `5/5` grounded, prompt-injection blocked, unauthorized access `HTTP 403`.
+- **Stage A (`10 riders / 15 orders / 30s`, `+45s` drain, `3` SSE)**: **`0` HTTP errors** (`0` 502 / 5xx / 429 / timeouts), `0` double assignments, `0` capacity violations; `location_ingest_latency_ms` improved **`910 ms → 723.6 ms` avg (`504 → 423.2 ms` p50, `4029 → 2562.5 ms` p95)**; `dispatch_offer_to_accept_s` avg `1.13 s` (`p50 0.81 s`); targeted single-order probe observed **`2.6 s`** `READY → offer` on live Render. Note: the 8 offers picked up by Stage A riders were older leftover `READY` orders near the same coordinates (anti-starvation age priority worked as designed).
+- **Stage B (`30 riders / 45 orders / 60s`, `+45s` drain, `5` SSE)**: Saturated Render's **`0.1 CPU`** free-tier cap — **`494` Render edge `502` responses + `1` `ReadTimeout`**, `0` HTTP 429s, `0` double assignments, `0` capacity violations; `location_ingest_latency_ms` averaged **`2,678 ms`** (vs `5,438 ms` baseline while responding). Per safety policy, **escalation stopped here** — Stage C (`50/100`) and Stage D (`100/300`) were **not** executed against the live free-tier instance.
+- **Maximum Sustainable Live Workload (Render Free Tier)**: **~10 riders / 15 orders per 30s** (`~2 req/s` GPS + light order lifecycle) cleanly with zero errors.
+
 ### Honest Assessment
 - **Memory (`512 MB RAM`) & Redis (`25 MB / 50 conn`)**: **Sufficient** with comfortable headroom under 100 riders + 300 orders thanks to `TrackingHub`, `worker_runtime`, and `REDIS_MAX_CONNECTIONS=16`.
-- **CPU (`0.1 CPU`)**: **Not sufficient for the full 100-rider / 300-order / 120s burst** without elevated latency; suitable for smoke testing, demo walkthroughs, and small-to-medium evaluation rates. Upgrading CPU when budget permits removes the remaining single-core saturation bottleneck.
+- **CPU (`0.1 CPU`)**: **Not sufficient for the 30-rider/45-order or 100-rider/300-order bursts** without Render edge `502`s and elevated latency; suitable for smoke testing, live demos, AI support checks, and small evaluation rates. Upgrading CPU when budget permits removes the remaining single-core saturation bottleneck.
