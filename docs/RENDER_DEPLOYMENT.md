@@ -1,6 +1,6 @@
 # Deploying Tomato Live on Render (Free Tier — ₹0 / month)
 
-This guide deploys **Tomato Live** using the included [render.yaml](file:///d:/Harsh%20codes/Tomato%20Live%20Project/render.yaml) Blueprint with **only free-tier resources**:
+This guide deploys **Tomato Live** using the included [render.yaml](../render.yaml) Blueprint with **only free-tier resources**:
 
 | Render Resource | Type | Plan | Region | Role |
 |---|---|---|---|---|
