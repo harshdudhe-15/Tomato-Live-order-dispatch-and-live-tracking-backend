@@ -44,6 +44,7 @@ def _get_state() -> dict[str, Any]:
         pool_recycle=settings.db_pool_recycle_seconds,
         pool_timeout=settings.db_pool_timeout_seconds,
         pool_pre_ping=True,
+        connect_args={"timeout": 10, "command_timeout": 15},
         future=True,
     )
     session_factory = async_sessionmaker(
