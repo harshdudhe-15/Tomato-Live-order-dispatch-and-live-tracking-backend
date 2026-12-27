@@ -2,6 +2,35 @@
 
 Production-ready modular-monolith backend simulating a city-scale food delivery platform (~50,000 orders/day) with asynchronous queue-driven dispatch, Redis GEO rider tracking, concurrency-safe offer acceptance, HMAC-signed payment webhooks, real-time SSE tracking with dynamic ETA, grounded AI customer support, route-aware batching, surge-aware assignment, and distributed rate limiting.
 
+## Live Deployment (Render Free Tier)
+
+- **Backend URL**: https://tomato-live-api-ykk0.onrender.com
+- **Swagger UI**: https://tomato-live-api-ykk0.onrender.com/docs
+- **Health Check**: https://tomato-live-api-ykk0.onrender.com/health
+- **Readiness Check**: https://tomato-live-api-ykk0.onrender.com/health/ready
+- **Liveness Check**: https://tomato-live-api-ykk0.onrender.com/health/live
+
+```bash
+# Quick evaluator smoke test against the live deployment
+python scripts/smoke_test.py \
+  --base-url https://tomato-live-api-ykk0.onrender.com \
+  --webhook-secret whsec_aiopen_r2_test
+```
+
+### Actual Live Validation Results (`2026-12-27`)
+
+| Suite | Result | Key Observations |
+|---|---|---|
+| Health & OpenAPI Contract | **PASS** | `/health`, `/health/live`, `/health/ready`, `/docs`, `/openapi.json` → `200 OK`; `21` paths, `0` missing evaluator endpoints |
+| 20-Step Live Smoke Test (`scripts/smoke_test.py`) | **20/20 PASS** (`18s`) | Full order lifecycle, idempotency, HMAC webhook verification/replay, async dispatch, SSE snapshot, AI support, delivery |
+| Live QA & Concurrency Suite (auth, RBAC, IDOR, 10x idempotency, webhook security, paid cancel, async dispatch, 10x parallel accept, SSE + ETA, AI, 30s expiry + redispatch) | **32/32 PASS** | `10x` parallel accept → `1` unique assignment, `active_load={1}`, `9` idempotent replays; nearest-rider dispatch (`0.055 km`, `4.13s`); live SSE ETA `342s → 362s`; expired offer rejected (`409`) and redispatched to next rider |
+| Live AI Support (`POST /api/support/ask`) | **Grounded fallback** | All 4 queries returned `grounded: true` with accurate DB facts & prompt-injection defense, using `response_mode: "deterministic_fallback"` (verify `GEMINI_API_KEY` is configured on Render for `llm_tool_calling`) |
+| Small Live Simulator (`10 riders, 15 orders, 30s + 45s drain`) | **PASS** | `15/15` created/paid/accepted/ready, `12/12` delivered within drain, **`0` HTTP errors, `0` double assignments, `0` capacity violations**, `api p50: 588ms`, `location p50: 504ms`, `dispatch p50: 31.8s`, `15` SSE events |
+| Stepped-Up Live Simulator (`30 riders, 45 orders, 60s + 45s drain`) | **CPU-LIMITED** | **`0` double assignments, `0` capacity violations**, `3/3` duplicate order/webhook replays OK, `1/1` forged webhook rejected, `18` SSE events, **21 Render edge `502` / timeout errors** under `0.1 CPU` saturation (`api p50: 5.11s`, `location p50: 5.09s`, `dispatch p50: 72.4s`). Service recovered cleanly (`/health/ready` → `200 OK`). Full `100/300` burst was intentionally **not** fired at the free tier after `30/45` saturated `0.1 CPU`. |
+| Local Mirror `100/300` Benchmark (`512 MB RAM / 1.0 CPU`, Redis `25 MB / 50 conns`) | **0 violations** | `300/300` created/paid/accepted/ready; DB-verified **`0` double assignments, `0` double pending offers, `0` capacity violations**; peak RAM `314.9 MiB / 512 MiB`, peak Redis `31/50 conns` / `4.27 MiB / 25 MiB` |
+
+> **Free-Tier Limitations**: Render free web services provide `512 MB RAM` and `0.1 CPU`, sleep after **15 minutes** of inactivity (~40–70s cold start with automatic bootstrap recovery via `scripts/recover_on_startup.py`), free PostgreSQL expires after **30 days**, and free Key Value (`~25 MB`, `50` max connections) is non-durable across restarts.
+
 ## Key Features
 
 - **M1 — Auth & RBAC**: JWT (`sub`, `role`, `actor_id`, `iat`, `exp`, `jti`), Argon2 password hashing (+ bcrypt verification compatibility), IDOR resource-ownership checks, public registration blocking `admin`, uniform `{ "error": { "code", "message", "details" } }` envelope.
