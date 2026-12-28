@@ -29,6 +29,10 @@ def test_is_redis_oom_error_detection():
 
 def test_worker_runtime_close_is_idempotent_and_safe_on_running_loop():
     """Regression test for RuntimeError: This event loop is already running / Cannot close a running event loop."""
+    try:
+        prev_loop = asyncio.get_event_loop_policy().get_event_loop()
+    except RuntimeError:
+        prev_loop = None
 
     async def _run_inside_loop() -> None:
         mock_redis = AsyncMock()
@@ -59,15 +63,24 @@ def test_worker_runtime_close_is_idempotent_and_safe_on_running_loop():
         mock_engine.dispose.assert_awaited_once()
         worker_runtime._tls.state = None
 
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always", RuntimeWarning)
-        asyncio.run(_run_inside_loop())
-    unawaited = [w for w in caught if "was never awaited" in str(w.message)]
-    assert not unawaited
+    try:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", RuntimeWarning)
+            asyncio.run(_run_inside_loop())
+        unawaited = [w for w in caught if "was never awaited" in str(w.message)]
+        assert not unawaited
+    finally:
+        # Preserve thread event loop for subsequent pytest-asyncio tests on Python 3.12
+        asyncio.set_event_loop(prev_loop)
 
 
 def test_worker_runtime_sync_close_outside_running_loop():
     """Outside a running loop, close_worker_runtime() disposes resources, closes loop, and is idempotent."""
+    try:
+        prev_loop = asyncio.get_event_loop_policy().get_event_loop()
+    except RuntimeError:
+        prev_loop = None
+
     loop = asyncio.new_event_loop()
     mock_redis = AsyncMock()
     mock_pool = AsyncMock()
@@ -81,14 +94,17 @@ def test_worker_runtime_sync_close_outside_running_loop():
         "redis_client": mock_redis,
         "resources_disposed": False,
     }
-    worker_runtime.close_worker_runtime()
-    assert loop.is_closed()
-    assert getattr(worker_runtime._tls, "state", None) is None
-    mock_redis.aclose.assert_awaited_once()
-    mock_pool.disconnect.assert_awaited_once()
-    mock_engine.dispose.assert_awaited_once()
-    # Second call is a safe no-op
-    worker_runtime.close_worker_runtime()
+    try:
+        worker_runtime.close_worker_runtime()
+        assert loop.is_closed()
+        assert getattr(worker_runtime._tls, "state", None) is None
+        mock_redis.aclose.assert_awaited_once()
+        mock_pool.disconnect.assert_awaited_once()
+        mock_engine.dispose.assert_awaited_once()
+        # Second call is a safe no-op
+        worker_runtime.close_worker_runtime()
+    finally:
+        asyncio.set_event_loop(prev_loop)
 
 
 @pytest.mark.asyncio
