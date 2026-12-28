@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import time
+from contextlib import suppress
 from typing import Any
 
+from app.core.config import get_settings
 from app.core.logging import get_logger, task_id_var
 from app.db.worker_runtime import run_in_worker_loop, worker_redis, worker_session
 from app.services.dispatch_service import (
@@ -14,6 +17,17 @@ from app.services.location_service import evict_stale_riders, reconcile_rider_on
 from app.workers.celery_app import celery_app
 
 logger = get_logger(__name__)
+CELERY_HEARTBEAT_KEY = "heartbeat:celery"
+
+
+async def _write_celery_heartbeat(redis) -> None:
+    settings = get_settings()
+    with suppress(Exception):
+        await redis.set(
+            CELERY_HEARTBEAT_KEY,
+            str(int(time.time())),
+            ex=settings.worker_heartbeat_ttl_seconds,
+        )
 
 
 async def _expire_offers_async() -> dict[str, Any]:
@@ -24,6 +38,7 @@ async def _expire_offers_async() -> dict[str, Any]:
 
 async def _reconcile_ready_async() -> dict[str, Any]:
     redis = worker_redis()
+    await _write_celery_heartbeat(redis)
     async with worker_session() as session:
         enqueued = await reconcile_waiting_ready_orders(session, redis, limit=25)
         return {"reconciled_count": len(enqueued)}
@@ -31,6 +46,7 @@ async def _reconcile_ready_async() -> dict[str, Any]:
 
 async def _offline_sweep_async() -> dict[str, Any]:
     redis = worker_redis()
+    await _write_celery_heartbeat(redis)
     async with worker_session() as session:
         evicted = await evict_stale_riders(redis)
         if not evicted:

@@ -135,9 +135,16 @@ class Settings(BaseSettings):
     delay_pickup_seconds: int = 420
     delay_delivery_buffer_seconds: int = 180
 
-    # SSE
+    # SSE & Redis Memory Guardrails
     sse_heartbeat_seconds: float = 15.0
-    sse_stream_max_len: int = 200
+    sse_stream_max_len: int = 50
+    sse_stream_ttl_seconds: int = 3600
+    rider_active_orders_ttl_seconds: int = 7200
+    redis_memory_warn_pct: float = 75.0
+    redis_memory_critical_pct: float = 90.0
+    redis_dispatch_backlog_limit: int = 50
+    redis_maintenance_backlog_limit: int = 20
+    worker_heartbeat_ttl_seconds: int = 60
 
     @field_validator("database_url")
     @classmethod

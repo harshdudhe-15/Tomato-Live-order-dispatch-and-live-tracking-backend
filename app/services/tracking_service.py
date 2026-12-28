@@ -55,10 +55,11 @@ def tracking_phase_for_order(order_status: str, rider_id: uuid.UUID | str | None
 
 
 async def set_rider_active_order(redis: Redis, rider_id: uuid.UUID | str, order_id: uuid.UUID | str) -> None:
+    settings = get_settings()
     try:
         key = rider_active_orders_key(rider_id)
         await cast(Awaitable[int], redis.sadd(key, str(order_id)))
-        await redis.expire(key, 86400)
+        await redis.expire(key, settings.rider_active_orders_ttl_seconds)
     except Exception as exc:
         logger.warning("Failed to add active order to rider map", extra={"error": str(exc)})
 
@@ -89,6 +90,7 @@ async def publish_tracking_event(
     }
     encoded = json.dumps(envelope, default=str)
 
+    ttl = 300 if event_type in ("delivered", "cancelled") else settings.sse_stream_ttl_seconds
     try:
         pipe = redis.pipeline(transaction=False)
         pipe.xadd(
@@ -97,7 +99,7 @@ async def publish_tracking_event(
             maxlen=settings.sse_stream_max_len,
             approximate=True,
         )
-        pipe.expire(stream_key, 86400)
+        pipe.expire(stream_key, ttl)
         results = await pipe.execute()
         stream_id = str(results[0])
 

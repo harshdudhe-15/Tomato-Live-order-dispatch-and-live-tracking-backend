@@ -4,7 +4,7 @@ import asyncio
 import os
 import threading
 from collections.abc import AsyncGenerator, Coroutine
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from typing import Any, TypeVar
 
 from redis.asyncio import ConnectionPool, Redis
@@ -16,7 +16,9 @@ from sqlalchemy.ext.asyncio import (
 )
 
 from app.core.config import get_settings
+from app.core.logging import get_logger
 
+logger = get_logger(__name__)
 T = TypeVar("T")
 
 _tls = threading.local()
@@ -70,6 +72,7 @@ def _get_state() -> dict[str, Any]:
         "session_factory": session_factory,
         "redis_pool": redis_pool,
         "redis_client": redis_client,
+        "resources_disposed": False,
     }
     _tls.state = state
     return state
@@ -100,20 +103,66 @@ def worker_redis() -> Redis:
     return _get_state()["redis_client"]
 
 
+async def _dispose_resources(state: dict[str, Any]) -> None:
+    """Idempotently dispose async Redis and SQLAlchemy resources on their owning loop."""
+    if state.get("resources_disposed"):
+        return
+    state["resources_disposed"] = True
+    with suppress(Exception):
+        await state["redis_client"].aclose()
+    with suppress(Exception):
+        await state["redis_pool"].disconnect()
+    with suppress(Exception):
+        await state["engine"].dispose()
+
+
+async def aclose_worker_runtime() -> None:
+    """Async cleanup helper safe to await from INSIDE the running worker event loop.
+
+    Disposes Redis and SQLAlchemy pools without closing the currently running loop.
+    Repeated calls are idempotent no-ops.
+    """
+    state: dict[str, Any] | None = getattr(_tls, "state", None)
+    if not state:
+        return
+    await _dispose_resources(state)
+
+
 def close_worker_runtime() -> None:
-    """Gracefully dispose the current thread's loop-bound pools (called on shutdown)."""
+    """Synchronous loop + resource teardown for use ONLY outside a running event loop.
+
+    Safe and idempotent: if called while the loop is still running (e.g. mistakenly
+    from a coroutine's finally block), it never calls run_until_complete() or
+    loop.close(), avoiding RuntimeError.
+    """
     state: dict[str, Any] | None = getattr(_tls, "state", None)
     if not state:
         return
     loop: asyncio.AbstractEventLoop = state["loop"]
-    if not loop.is_closed():
-        async def _shutdown() -> None:
-            await state["redis_client"].aclose()
-            await state["redis_pool"].disconnect()
-            await state["engine"].dispose()
+    if loop.is_closed():
+        _tls.state = None
+        return
 
-        try:
-            loop.run_until_complete(_shutdown())
-        finally:
+    if loop.is_running():
+        logger.debug(
+            "close_worker_runtime called while loop is running; deferring loop close",
+            extra={"event_type": "worker_runtime_close_deferred"},
+        )
+        return
+
+    # Also guard against any *other* running loop on this thread
+    try:
+        running = asyncio.get_running_loop()
+    except RuntimeError:
+        running = None
+    if running is loop:
+        logger.debug("close_worker_runtime called from active loop; skipping sync close")
+        return
+
+    try:
+        if not state.get("resources_disposed"):
+            loop.run_until_complete(_dispose_resources(state))
+    finally:
+        if not loop.is_closed():
             loop.close()
-    _tls.state = None
+        _tls.state = None

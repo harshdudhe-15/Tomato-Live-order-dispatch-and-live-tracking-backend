@@ -77,8 +77,16 @@ async def recover_state() -> None:
         async with create_worker_session() as session:
             expired = await expire_due_offers(session, limit=200)
             repaired = await reconcile_rider_capacity_counters(session)
-            cached_orders = await reconcile_rider_online_orders_cache(session, client)
-            reconciled = await reconcile_waiting_ready_orders(session, client, limit=100)
+            cached_orders = 0
+            reconciled: list[str] = []
+            try:
+                cached_orders = await reconcile_rider_online_orders_cache(session, client)
+                reconciled = await reconcile_waiting_ready_orders(session, client, limit=25)
+            except Exception as exc:
+                logger.warning(
+                    "Redis recovery partially skipped due to Redis error; continuing startup",
+                    extra={"event_type": "startup_recovery_redis_warning", "error": type(exc).__name__},
+                )
             logger.info(
                 "Startup recovery complete",
                 extra={

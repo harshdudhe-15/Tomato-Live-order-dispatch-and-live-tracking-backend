@@ -872,7 +872,20 @@ async def reconcile_waiting_ready_orders(
     settings = get_settings()
     try:
         backlog = int(await redis.llen("celery:dispatch"))
-        if backlog >= 50:
+        if backlog >= settings.redis_dispatch_backlog_limit:
+            return []
+        mem_info = await redis.info(section="memory")
+        used = int(mem_info.get("used_memory") or 0)
+        maxmem = int(mem_info.get("maxmemory") or 0)
+        if maxmem > 0 and (used / maxmem) * 100.0 >= settings.redis_memory_critical_pct:
+            logger.warning(
+                "Skipping dispatch reconciliation due to critical Redis memory usage",
+                extra={
+                    "event_type": "redis_memory_backpressure",
+                    "used_memory": used,
+                    "maxmemory": maxmem,
+                },
+            )
             return []
     except Exception:
         pass
@@ -890,6 +903,7 @@ async def reconcile_waiting_ready_orders(
             OutboxEvent.aggregate_id == Order.id,
             OutboxEvent.event_type == "ORDER_READY",
             OutboxEvent.published_at.is_(None),
+            OutboxEvent.attempts < settings.outbox_max_attempts,
         )
     )
     ready_orders = list(

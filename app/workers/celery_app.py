@@ -71,7 +71,7 @@ celery_app.conf.update(
         },
         "reconcile-outbox-backlog": {
             "task": "app.workers.outbox_tasks.relay_outbox_once",
-            "schedule": 30.0,
+            "schedule": 60.0,
         },
     },
 )

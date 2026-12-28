@@ -13,6 +13,7 @@ Modular-monolith backend simulating a city-scale food delivery platform (~50,000
 - **Evaluator Quick-Start**: [EVALUATOR_GUIDE.md](EVALUATOR_GUIDE.md)
 - **5-Minute Demo Script**: [docs/DEMO_SCRIPT.md](docs/DEMO_SCRIPT.md)
 - **Render Free-Tier Guide**: [docs/RENDER_DEPLOYMENT.md](docs/RENDER_DEPLOYMENT.md)
+- **Redis OOM Recovery Runbook**: [docs/PHASE4_REDIS_RECOVERY.md](docs/PHASE4_REDIS_RECOVERY.md)
 
 ## Problem Statement
 
