@@ -45,6 +45,7 @@ from app.services.tracking_service import (
     set_rider_active_order,
 )
 from app.utils.geo import zone_id_for_coords
+from app.utils.redis_queue import get_async_queue_depth
 
 logger = get_logger(__name__)
 
@@ -871,7 +872,7 @@ async def reconcile_waiting_ready_orders(
     """
     settings = get_settings()
     try:
-        backlog = int(await redis.llen("celery:dispatch"))
+        backlog = await get_async_queue_depth(redis, "dispatch")
         if backlog >= settings.redis_dispatch_backlog_limit:
             return []
         mem_info = await redis.info(section="memory")

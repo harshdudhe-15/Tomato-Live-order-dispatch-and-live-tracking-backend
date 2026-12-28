@@ -23,6 +23,7 @@ from app.services.outbox_service import (
     mark_outbox_failed,
     mark_outbox_published_bulk,
 )
+from app.utils.redis_queue import get_async_queue_depth
 from app.workers.celery_app import celery_app
 from app.workers.dispatch_tasks import dispatch_order_task, trigger_waiting_dispatch_task
 
@@ -100,19 +101,32 @@ async def relay_batch_once(worker_id: str | None = None) -> dict[str, int]:
     oom_hit = 0
     deferred = 0
 
-    # Queue backpressure: avoid flooding Redis broker when dispatch queue is already full
+    # Queue backpressure + proactive memory guard: NEVER claim more events than remaining queue slots.
+    remaining_slots = settings.outbox_batch_size
     try:
         redis = worker_redis()
-        q_len = int(await redis.llen("celery:dispatch"))
+        q_len = await get_async_queue_depth(redis, "dispatch")
         if q_len >= settings.redis_dispatch_backlog_limit:
             return {"published": 0, "failed": 0, "oom": 0, "deferred": q_len}
+        remaining_slots = max(1, settings.redis_dispatch_backlog_limit - q_len)
+        mem_info = await redis.info(section="memory")
+        used = int(mem_info.get("used_memory") or 0)
+        maxmem = int(mem_info.get("maxmemory") or 0)
+        if maxmem > 0 and (used / maxmem) * 100.0 >= settings.redis_memory_critical_pct:
+            _log_oom_rate_limited(
+                "Redis memory at critical threshold; deferring outbox publish",
+                used_memory=used,
+                maxmemory=maxmem,
+            )
+            return {"published": 0, "failed": 0, "oom": 1, "deferred": 0}
     except Exception as exc:
         if is_redis_oom_error(exc):
             _log_oom_rate_limited("Redis OOM detected during queue backlog check", error=str(exc))
             return {"published": 0, "failed": 0, "oom": 1, "deferred": 0}
 
+    claim_limit = min(settings.outbox_batch_size, remaining_slots)
     async with worker_session() as session:
-        events = await claim_outbox_batch(session, worker_id=wid)
+        events = await claim_outbox_batch(session, worker_id=wid, batch_size=claim_limit)
         for idx, event in enumerate(events):
             if oom_hit:
                 # Defer remaining claimed events with backoff instead of hammering OOM Redis

@@ -116,6 +116,7 @@ async def test_outbox_relay_short_circuits_on_redis_oom():
     ]
     mock_redis = AsyncMock()
     mock_redis.llen.return_value = 0
+    mock_redis.info.return_value = {"used_memory": 1_000_000, "maxmemory": 25_000_000}
 
     fake_session = AsyncMock()
 
@@ -154,7 +155,7 @@ async def test_outbox_relay_short_circuits_on_redis_oom():
 @pytest.mark.asyncio
 async def test_outbox_relay_respects_queue_backpressure():
     mock_redis = AsyncMock()
-    mock_redis.llen.return_value = 100
+    mock_redis.llen.side_effect = lambda k: 100 if k == "celery:dispatch" else 0
     with (
         patch.object(outbox_tasks, "worker_redis", return_value=mock_redis),
         patch.object(outbox_tasks, "claim_outbox_batch", new=AsyncMock()) as mock_claim,
@@ -272,3 +273,147 @@ def test_redis_audit_redacts_credentials():
     redacted = mod.redact_url("rediss://default:super-secret-password@red-abc.singapore-keyvalue.render.com:6379/0")
     assert "super-secret-password" not in redacted
     assert "red-abc.singapore-keyvalue.render.com:6379/0" in redacted
+
+
+def test_beat_schedule_has_expires_and_backpressure_scheduler():
+    from app.workers.celery_app import BackpressurePersistentScheduler, celery_app
+
+    assert celery_app.conf.beat_scheduler is BackpressurePersistentScheduler
+    for name, cfg in celery_app.conf.beat_schedule.items():
+        opts = cfg.get("options") or {}
+        assert "expires" in opts and int(opts["expires"]) > 0, f"Beat entry '{name}' missing options.expires"
+
+    sched = BackpressurePersistentScheduler.__new__(BackpressurePersistentScheduler)
+    fake_client = MagicMock()
+    fake_client.info.return_value = {"used_memory": 1_000_000, "maxmemory": 25_000_000}
+    fake_client.llen.side_effect = lambda k: 25 if k == "celery:maintenance" else 0
+    sched._bp_client = fake_client
+
+    entry = SimpleNamespace(task="app.workers.maintenance_tasks.expire_offers_sweep")
+    assert sched._should_skip_entry(entry) is True
+
+    # Healthy memory + low maintenance queue -> allow
+    fake_client.llen.side_effect = lambda k: 2 if k == "celery:maintenance" else 0
+    assert sched._should_skip_entry(entry) is False
+
+    # Critical memory -> skip even with empty queue
+    fake_client.info.return_value = {"used_memory": 24_000_000, "maxmemory": 25_000_000}
+    assert sched._should_skip_entry(entry) is True
+
+
+@pytest.mark.asyncio
+async def test_outbox_relay_caps_claim_to_remaining_dispatch_slots():
+    """With backlog=48 and limit=50, relay_batch_once must claim AT MOST 2 events."""
+    from contextlib import asynccontextmanager
+
+    mock_redis = AsyncMock()
+    mock_redis.llen.side_effect = lambda k: 48 if k == "celery:dispatch" else 0
+    mock_redis.info.return_value = {"used_memory": 1_000_000, "maxmemory": 25_000_000}
+    fake_session = AsyncMock()
+
+    @asynccontextmanager
+    async def _fake_session_ctx():
+        yield fake_session
+
+    with (
+        patch.object(outbox_tasks, "worker_redis", return_value=mock_redis),
+        patch.object(outbox_tasks, "worker_session", _fake_session_ctx),
+        patch.object(outbox_tasks, "claim_outbox_batch", new=AsyncMock(return_value=[])) as mock_claim,
+    ):
+        await outbox_tasks.relay_batch_once(worker_id="cap-test")
+
+    assert mock_claim.await_args is not None
+    assert mock_claim.await_args.kwargs["batch_size"] == 2
+
+
+@pytest.mark.asyncio
+async def test_outbox_relay_defers_proactively_at_critical_memory():
+    mock_redis = AsyncMock()
+    mock_redis.llen.return_value = 0
+    mock_redis.info.return_value = {"used_memory": 24_500_000, "maxmemory": 25_000_000}
+    with (
+        patch.object(outbox_tasks, "worker_redis", return_value=mock_redis),
+        patch.object(outbox_tasks, "claim_outbox_batch", new=AsyncMock()) as mock_claim,
+    ):
+        stats = await outbox_tasks.relay_batch_once(worker_id="mem-test")
+    assert stats["oom"] == 1
+    assert stats["published"] == 0
+    mock_claim.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_priority_queue_depth_counts_all_kombu_priorities():
+    from app.utils.redis_queue import get_async_queue_depth, priority_queue_keys
+
+    keys = priority_queue_keys("dispatch")
+    assert keys[0] == "celery:dispatch"
+    assert len(keys) == 4
+    mock_redis = AsyncMock()
+    mock_redis.llen.side_effect = lambda k: 10 if k == "celery:dispatch" else 5
+    assert await get_async_queue_depth(mock_redis, "dispatch") == 25
+
+
+def test_broker_inspect_metadata_hides_raw_body_and_flags_unknown():
+    import base64
+    import importlib.util
+    import json
+    from pathlib import Path
+
+    spec = importlib.util.spec_from_file_location("redis_broker_inspect", Path("scripts/redis_broker_inspect.py"))
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    idxs = mod.sample_indices(15476, 100)
+    assert len(idxs) == 100 and idxs[0] == 0 and idxs[-1] == 15475
+
+    body_b64 = base64.b64encode(json.dumps([["secret-order-uuid-123"], {}, {}]).encode()).decode()
+    raw = json.dumps(
+        {
+            "headers": {
+                "task": "app.workers.dispatch_tasks.dispatch_order_task",
+                "id": "11111111-2222-3333-4444-555555555555",
+                "retries": 2,
+                "expires": None,
+            },
+            "body": body_b64,
+        }
+    )
+    meta = mod.parse_message_metadata(raw)
+    assert meta["reconstructable"] is True
+    assert meta["retries"] == 2
+    assert meta["id_is_uuid_like"] is True
+    assert "secret-order-uuid-123" not in json.dumps(meta)
+
+    unknown = mod.parse_message_metadata(json.dumps({"headers": {"task": "custom.unknown_task"}}))
+    assert unknown["reconstructable"] is False
+
+
+def test_broker_recovery_refuses_execute_without_guards():
+    import subprocess
+    import sys
+
+    r1 = subprocess.run(
+        [sys.executable, "scripts/redis_broker_recovery.py", "--redis-url", "redis://127.0.0.1:6399/0", "--execute"],
+        capture_output=True,
+        text=True,
+    )
+    assert r1.returncode == 2
+    assert "producers-stopped" in r1.stderr
+
+    r2 = subprocess.run(
+        [
+            sys.executable,
+            "scripts/redis_broker_recovery.py",
+            "--redis-url",
+            "redis://127.0.0.1:6399/0",
+            "--execute",
+            "--producers-stopped",
+            "--confirm",
+            "WRONG",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert r2.returncode == 2
+    assert "UNLINK_RECONSTRUCTABLE_QUEUES" in r2.stderr
